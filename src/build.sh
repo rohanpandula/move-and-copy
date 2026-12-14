@@ -1,7 +1,11 @@
 #!/bin/zsh
 set -eu
 cd "$(dirname "$0")"
-APP="../Move & Copy.app"
+APP="$PWD/../Move & Copy.app"
+if [[ -e "$APP" ]]; then
+    echo "Move the existing app build aside before rebuilding."
+    exit 1
+fi
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp engine.py library.py Preview.icns "$APP/Contents/Resources/"
 cat > "$APP/Contents/Info.plist" <<'PLIST'
@@ -13,8 +17,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>MoveCopy</string>
 <key>CFBundleName</key><string>Move &amp; Copy</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.1</string>
-<key>CFBundleVersion</key><string>2</string>
+<key>CFBundleShortVersionString</key><string>1.2</string>
+<key>CFBundleVersion</key><string>3</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>LSUIElement</key><true/>
 <key>LSMultipleInstancesProhibited</key><true/>
@@ -25,13 +29,20 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 PLIST
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+zsh runtime.sh "$APP/Contents" "$tmp"
 for arch in arm64 x86_64; do
     xcrun swiftc -target "$arch-apple-macosx14.0" -O -parse-as-library App.swift Interface.swift Model.swift Style.swift -o "$tmp/$arch"
 done
 xcrun lipo -create "$tmp/arm64" "$tmp/x86_64" -output "$APP/Contents/MacOS/MoveCopy"
+sign=(-f -s -)
 if [[ -n "${DEVELOPER_ID:-}" ]]; then
-    codesign --force --options runtime --timestamp --sign "$DEVELOPER_ID" "$APP"
-else
-    codesign --force --sign - "$APP"
+    sign=(-f --options runtime --timestamp -s "$DEVELOPER_ID")
 fi
-codesign --verify --strict "$APP"
+for code in "$APP"/Contents/Frameworks/* "$APP/Contents/MacOS/MediaWorker"; do
+    archs=$(xcrun lipo -archs "$code")
+    [[ "$archs" == *arm64* && "$archs" == *x86_64* ]] || exit 1
+    codesign "${sign[@]}" "$code"
+done
+codesign "${sign[@]}" "$APP"
+codesign --verify --deep --strict "$APP"
+env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin "$APP/Contents/MacOS/MediaWorker" self-test

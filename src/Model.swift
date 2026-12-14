@@ -21,11 +21,14 @@ final class Agent: ObservableObject {
     @Published var setupError = ""
     private var generation = UUID()
     var configured: Bool { !(UserDefaults.standard.string(forKey: "host") ?? "").isEmpty }
-    static var prefix: String {
-        FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/python3") ? "/opt/homebrew" : "/usr/local"
+    static var workerURL: URL {
+        Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/MediaWorker")
     }
     static var dependencies: Bool {
-        ["python3","exiftool"].allSatisfy {FileManager.default.isExecutableFile(atPath: prefix + "/bin/" + $0)}
+        let fm = FileManager.default
+        return fm.isExecutableFile(atPath: workerURL.path)
+            && fm.isExecutableFile(atPath: "/usr/bin/perl")
+            && fm.isReadableFile(atPath: Bundle.main.resourceURL!.appendingPathComponent("ExifTool/exiftool").path)
     }
     func discover() {
         for url in FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: []) ?? [] {
@@ -83,7 +86,7 @@ final class Agent: ObservableObject {
             return
         }
         guard Self.dependencies else {
-            setupError = "Install Python 3 and ExifTool with Homebrew."
+            setupError = "The media helper is unavailable. Reinstall Move & Copy."
             return
         }
         configure()
@@ -91,7 +94,7 @@ final class Agent: ObservableObject {
     }
     private var testing = false
     func health() {
-        guard Self.dependencies else {online = "Install Python 3 and ExifTool"; return}
+        guard Self.dependencies else {online = "Media helper unavailable"; return}
         guard configured else {online = "Set up your server in Settings"; return}
         guard !testing else { return }
         let requested = generation
@@ -170,15 +173,14 @@ final class Agent: ObservableObject {
     }
     static func worker(_ args: [String]) -> Process {
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: prefix + "/bin/python3")
+        p.executableURL = workerURL
         let prefs = UserDefaults.standard
         var env = ProcessInfo.processInfo.environment
         env["MC_HOST"] = prefs.string(forKey:"host") ?? ""
         env["MC_LIBRARY"] = prefs.string(forKey:"library") ?? ""
         env["MC_EXCLUDED"] = prefs.string(forKey:"excluded") ?? ""
         p.environment = env
-        p.arguments =
-            ["-I", "-B", "-u", Bundle.main.resourceURL!.appendingPathComponent("engine.py").path] + args
+        p.arguments = args
         p.standardError = FileHandle.standardError
         return p
     }

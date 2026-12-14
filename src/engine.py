@@ -23,8 +23,7 @@ HERE = Path(__file__).resolve().parent
 EXCLUDED = {s.strip().upper() for s in os.getenv("MC_EXCLUDED", "").split(",") if s.strip()}
 REMOTE = os.getenv("MC_LIBRARY", "").strip()
 HOST = os.getenv("MC_HOST", "").strip()
-EXIFTOOL = next((p for p in ("/opt/homebrew/bin/exiftool", "/usr/local/bin/exiftool")
-                 if os.access(p, os.X_OK)), None)
+EXIFTOOL = HERE / "ExifTool" / "exiftool"
 PHOTO = set("raf arw nef cr2 cr3 dng orf rw2 pef srw jpg jpeg heic heif hif".split())
 VIDEO = set("mov mp4 m4v mts m2ts avi mkv mxf insv mpg mpeg crm braw r3d".split())
 SIDE = set("xml thm lrv lrf srt vtt cif cpf bim smi udm rmd xmp".split())
@@ -236,7 +235,7 @@ class Server:
 
 
 def metadata(paths):
-    require(EXIFTOOL, "Install ExifTool with Homebrew, then reopen Move & Copy.")
+    require(EXIFTOOL.is_file(), "Bundled ExifTool is missing. Reinstall Move & Copy.")
     tags = [
         "Model",
         "DeviceModelName",
@@ -254,11 +253,12 @@ def metadata(paths):
     for i in range(0, len(paths), 40):
         group = paths[i : i + 40]
         args = (
-            [EXIFTOOL, "-config", "", "-j", "-G1", "-api", "LargeFileSupport=1"]
+            ["/usr/bin/perl", EXIFTOOL, "-config", "", "-j", "-G1", "-api", "LargeFileSupport=1"]
             + ["-" + t for t in tags]
             + group
         )
-        r = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=240)
+        r = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           timeout=240, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
         for item in json.loads(r.stdout):
             yield item["SourceFile"], item
 
@@ -941,6 +941,18 @@ def authorize():
 
 def main():
     cmd = sys.argv[1]
+    if cmd == "self-test":
+        version = subprocess.check_output(
+            ["/usr/bin/perl", EXIFTOOL, "-config", "", "-ver"],
+            env={"PATH": "/usr/bin:/bin"}, text=True, timeout=15
+        ).strip()
+        require(version == "13.68", "Unexpected ExifTool version")
+        require(sys.version_info[:3] == (3, 14, 11) and sys.flags.isolated, "Unexpected Python")
+        require(hashlib.sha256(b"test").hexdigest().startswith("9f86d081"), "SHA-256 failed")
+        require(ET.fromstring("<ok/>").tag == "ok", "XML parser failed")
+        require(plistlib.loads(plistlib.dumps({"ok": True}))["ok"], "Plist parser failed")
+        emit(event="self-test", python=sys.version.split()[0], exiftool=version)
+        return
     if cmd == "probe":
         try:
             v = volume(sys.argv[2])

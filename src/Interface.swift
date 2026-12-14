@@ -245,9 +245,11 @@ struct Panel: View {
                 TextField("Absolute FTPDropbox path", text: $m.library)
                 Text("Exclude drives by volume UUID (optional)").note()
                 TextField("Comma-separated UUIDs", text: $m.excluded)
+                Text("FTPDropbox is the server folder where FTP Camera Dropbox sorts your photos.").note()
+                Link("Set up FTP Camera Dropbox ↗", destination: URL(string: "https://github.com/rohanpandula/FTP-Camera-Dropbox#quickstart")!)
+                    .font(.system(size: 12, weight: .medium)).foregroundStyle(blue)
                 if !Agent.dependencies {
-                    Text("In Terminal, run").note()
-                    Text("brew install python exiftool").font(.system(.body,design:.monospaced)).textSelection(.enabled)
+                    Text("The media helper is unavailable. Reinstall Move & Copy.").note()
                 }
                 if !m.setupError.isEmpty {Text(m.setupError).foregroundStyle(.red).font(.caption)}
             }.textFieldStyle(.roundedBorder)

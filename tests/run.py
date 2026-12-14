@@ -32,6 +32,7 @@ def quiet(**kw):
 
 
 e.emit = quiet
+e.EXIFTOOL = e.HERE.parent / "Move & Copy.app/Contents/Resources/ExifTool/exiftool"
 original_volume = e.volume
 original_servercmd = e.servercmd
 

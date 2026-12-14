@@ -1,3 +1,4 @@
+import sys
 import shutil
 import subprocess
 from pathlib import Path
@@ -122,7 +123,7 @@ try:
     script = (
         script[: script.index("if __name__")]
         + f"""
-def servercmd():return [sys.executable,'-I','-B','-c', 'import os,runpy;os.chdir('+repr({str(t.remote)!r})+');runpy.run_path('+repr(str(HERE/'library.py'))+',run_name="__main__")']
+def servercmd():return [{sys.executable!r},'-I','-B','-c', 'import os,runpy;os.chdir('+repr({str(t.remote)!r})+');runpy.run_path('+repr(str(HERE/'library.py'))+',run_name="__main__")']
 def volume(path):
     require(path=={t.v["path"]!r},'Not the disposable test volume')
     return {t.v!r}
