@@ -1,78 +1,107 @@
 # Move & Copy
 
-A macOS menu bar app for moving camera media to Unraid. Plug in a card, choose photos or videos, and see where each file will land. Copy a video first and return to the photos without scanning the card again.
+Move & Copy is a macOS menu bar app for importing photos and videos to Unraid. Plug in a camera, SD card or external drive, review the files and their destinations, then choose **Copy** or **Move**.
 
-[**Download the Mac DMG**](https://github.com/rohanpandula/move-and-copy/releases/download/v1.3/Move-and-Copy-1.3.dmg) · [Release notes](https://github.com/rohanpandula/move-and-copy/releases/latest) · [Setup](#setup) · [Settings](#settings) · [How verification works](#how-verification-works) · [Build from source](#build-from-source)
+[**Download Move & Copy 1.3 for Mac**](https://github.com/rohanpandula/move-and-copy/releases/download/v1.3/Move-and-Copy-1.3.dmg) · [Release notes and checksum](https://github.com/rohanpandula/move-and-copy/releases/tag/v1.3)
 
-**macOS 14+ · Apple silicon and Intel**
+**macOS 14+ · Apple silicon and Intel · Signed and notarized · Python and ExifTool included**
 
-Python and ExifTool are included. You can install the app by dragging it to Applications.
+You’ll need SSH access to your server and a running [FTP Camera Dropbox](https://github.com/rohanpandula/FTP-Camera-Dropbox) sorter for photos.
 
-![Move & Copy selects Videos, copies a clip and two camera files, verifies all three on Unraid, and opens Review photos.](docs/move-and-copy.gif)
+[Setup](#setup) · [First transfer](#first-transfer) · [Settings](#settings) · [Verification](#how-verification-works) · [Troubleshooting](#troubleshooting) · [Build from source](#build-from-source)
+
+![Move & Copy copies a video and two camera files, verifies all three on Unraid, then returns to the photos without another scan.](docs/move-and-copy.gif)
 
 ## What is FTPDropbox?
 
-[**FTP Camera Dropbox**](https://github.com/rohanpandula/FTP-Camera-Dropbox) is the companion Docker project that runs on your server. It accepts wireless camera uploads, validates photos, sorts them by capture date and file type, and puts files that fail validation in `quarantine/`.
+**FTPDropbox** is the library folder on your server. [FTP Camera Dropbox](https://github.com/rohanpandula/FTP-Camera-Dropbox) is the Docker project that sorts wireless camera uploads into that library. Move & Copy uses SSH to put files from a connected card into the same library. You can leave the network share unmounted.
 
-**FTPDropbox** is the shared library folder on that server. Move & Copy gives you a second way to fill the same library from a USB camera or card reader. It uses SSH, so the Mac can transfer files without mounting a network drive.
-
-| From your card | Default destination |
+| Media | Where it goes by default |
 | --- | --- |
-| Photos | Move & Copy uploads to `incoming/`. The sorter places each photo in `sorted/YYYY-MM-DD/raw/`, `jpg/` or `heif/`. |
-| Videos | Move & Copy writes directly to `sorted/YYYY-MM-DD/video/` using the recording date. |
-| Recognized camera files | Sony XML, thumbnails and other matched files travel with the clip. |
+| Photos | Move & Copy uploads new photos to `incoming/`. The sorter organizes them by date and type under `sorted/YYYY-MM-DD/{raw,jpg,heif}/`. |
+| Videos | Clips go straight to `sorted/YYYY-MM-DD/video/` by recording date, bypassing the photo inbox. |
+| Camera files | Recognized companions such as Sony XML files and thumbnails go beside their clip. Embedded metadata stays in the video. |
 
 ## Setup
 
-### On your Mac
+### 1. Prepare the server
 
-1. Open the [latest DMG](https://github.com/rohanpandula/move-and-copy/releases/latest), drag **Move & Copy** into **Applications**, and open the app. Look for the SD card in your menu bar.
-2. In **Server**, enter your SSH alias or `user@host` and the absolute path of the library on the server. Leave the port empty to use your SSH configuration. Choose **Test connection** to check the unsaved settings without uploading files.
-3. Open **Drives** and turn on **Ignore** for each connected drive you want to skip.
-4. Choose **Save**. The app checks connected media and asks before copying or moving anything.
+Already running the sorter with SSH access? [Connect your Mac](#2-connect-your-mac).
 
-Allow **Local Network** for Move & Copy to reach your server and **Removable Volumes** to read your card when macOS asks. If either was declined, review **System Settings → Privacy & Security → Local Network** or **Files and Folders**. Then try **Check server** or **Refresh drives** in the menu bar panel.
+The server needs Python 3.11+ at `/usr/bin/python3` and a filesystem that supports atomic renames without overwriting existing files.
 
-### On your server
+1. Follow the [FTP Camera Dropbox quickstart](https://github.com/rohanpandula/FTP-Camera-Dropbox#quickstart). For a new installation, set `CAMERA_DATA_SOURCE=/mnt/user/FTPDropbox` in the server’s `.env` before starting Docker, or choose your own absolute host path. Changing this setting on an existing installation won’t migrate your files.
+2. Give the transfer account read and write access to `incoming/` and `sorted/`. Use a dedicated account if possible. For root SSH sessions, the helper uses `setpriv` to run as `nobody:users`.
+3. Set up SSH key access from your Mac. Verify the host key in Terminal on your first connection. Then run the following command with your SSH alias or `user@host` in place of `camera-nas`. It should print the server’s Python version without asking for a password.
 
-If your library and SSH access already work, keep your existing setup.
+   ```sh
+   ssh -o BatchMode=yes camera-nas /usr/bin/python3 --version
+   ```
 
-- For a new installation, follow the [FTP Camera Dropbox quickstart](https://github.com/rohanpandula/FTP-Camera-Dropbox#quickstart). Before starting Docker, set `CAMERA_DATA_SOURCE=/mnt/user/FTPDropbox` in the server project’s `.env` file, or choose your own absolute library path. Use the same host path in the app. Changing this setting on an existing installation does not migrate the files.
-- The server needs Python 3.11 or newer at `/usr/bin/python3`, read and write access to `incoming/` and `sorted/`, and a filesystem that supports atomic no-replace renames.
-- Use an SSH key and verify the server’s host key in Terminal first. Test with `ssh -o BatchMode=yes camera-nas /usr/bin/python3 --version`, replacing `camera-nas` with your alias. Prefer a dedicated account with access only to the library. For root SSH sessions, the helper uses `setpriv` to run as `nobody:users`.
+### 2. Connect your Mac
 
-## Settings
+1. Open the DMG, drag **Move & Copy** into **Applications** and launch it. Look for the SD card icon in the menu bar.
+2. In **Settings → Server**, enter your SSH host and the library’s full path **on the server**, such as `/mnt/user/FTPDropbox`. Leave **Port** blank to use your SSH configuration.
+3. Check the destination preview in **Folders**. Choose **Server → Test connection** to check both folders before saving. This test reads the folders without uploading files.
+4. In **Drives**, turn on **Ignore** for any connected SSD or other storage you want to skip. Click **Save**.
 
-Click the gear in the menu bar panel to open Settings when a scan or transfer is idle. **Save** applies changes across all pages. **Cancel** or closing the window discards them.
-
-| Page | What you can change |
-| --- | --- |
-| **General** | Open at login, scan at launch or on connection, select photos, videos or both by default, limit scanning to top-level `DCIM` and `PRIVATE` folders, play a sound or reveal the receipt on completion. |
-| **Server** | Set the SSH host, port and library path. Test the connection to both the inbox and sorted folder. |
-| **Folders** | Preview the route and choose names for the photo inbox, sorted library and dated video subfolder. Keep `incoming`, `sorted` and `video` for a standard installation. |
-| **Drives** | Ignore connected storage by name or add a volume or partition UUID. Exclusions survive renaming. Internal disks, disk images and network drives are always skipped. |
-| **Transfers** | Enable Copy only, add an extra confirmation before Move, set the sorter wait from 1 to 120 minutes and choose speed units, graph and time remaining. |
-
-Folder changes affect future transfers. They leave existing media and server configuration untouched. Match the photo inbox and sorted names to the sorter. Changing the video folder can cause existing clips in the old folder to be copied again. Changing the server, folders, scan scope or exclusions clears cached reviews.
-
-If a separate FTPDropbox Lightroom Classic plug-in is installed, a Lightroom page shows its import mode and where to edit camera presets. The DMG includes no Lightroom plug-in.
+When macOS asks, allow **Local Network** to reach the server and **Removable Volumes** to read the card.
 
 ## First transfer
 
-Use **Copy** with a test card first. Open **Show files** to review the selection. By default, the app searches eligible folders across the device, including folders outside DCIM. It displays transfer speed, time remaining and a receipt with the verified paths.
+Connect a card or a camera in USB mass storage mode. The app scans automatically by default and waits for your approval before transferring files. Choose **Photos**, **Videos** or **Both**. Open **Show files** to check the selection, destination folders and matched camera files. Start with **Copy** to try the workflow while keeping your originals.
 
-**Copy** leaves originals on the device. **Move** removes selected originals after verification, including verified duplicates already on the server. Keep a separate backup.
+| Action | New files | Verified duplicates | Originals on the device |
+| --- | --- | --- | --- |
+| **Copy** | Upload and verify | Skip the upload | Keep all |
+| **Move** | Upload and verify | Skip the upload | Remove all selected originals after the entire batch passes verification, including duplicates |
 
-Choose **Review photos** after transferring videos, or reopen **Review** from the menu bar. Each device keeps its own list while connected. Refresh after changing files. A reconnect, restart or interrupted transfer may require another scan.
+Keep a separate backup of your library. To hide the Move button, turn on **Settings → Transfers → Copy only**.
+
+**Want to copy videos first?** Choose **Videos → Copy**, then **Review photos** when the transfer finishes. You can also reopen **Review** from the menu bar while the device stays connected. If you add or change files on the card, choose **Scan again**.
+
+## Settings
+
+Click the gear in the menu bar panel when no scan or transfer is running. **Save** applies changes across all pages. **Cancel** or closing the window discards them.
+
+<img src="docs/folders.png" width="740" alt="Folders settings with editable inbox, sorted library and video folder names, and a preview of the two destination paths.">
+
+| Page | What you can change |
+| --- | --- |
+| **General** | Open at login, scan at launch or on connection, choose the default media selection, scan the entire drive or only `DCIM` and `PRIVATE`, play a sound and show the receipt in Finder. |
+| **Server** | Edit the SSH host, port and library path. Test the connection before saving. |
+| **Folders** | Set the photo inbox, sorted library and video folder names. Preview both routes or restore the defaults. |
+| **Drives** | Ignore connected drives by name or add a volume or partition UUID. Exclusions survive renaming. Internal disks, disk images and network shares are always skipped. |
+| **Transfers** | Hide Move with **Copy only**, ask for an extra confirmation before Move, adjust the sorter wait from 1 to 120 minutes, choose MB/s or MiB/s, and toggle the speed graph and time remaining. |
+
+<details>
+<summary>See the transfer controls</summary>
+
+<img src="docs/transfers.png" width="740" alt="Transfers settings showing Copy only, Ask again before Move, the default eight-minute sorter wait, speed units, graph, time remaining and receipts.">
+
+</details>
+
+**Changing folders** affects future transfers. Match the inbox and sorted names to the server configuration. The app leaves existing files and the sorter untouched. Changing the video folder can cause clips in the old folder to be copied again. Changing the server, folders, scan scope or drive exclusions clears saved reviews. Changing the speed display keeps them.
+
+The **Lightroom** sidebar item requires the FTPDropbox plug-in for Lightroom Classic, which the DMG doesn’t include. Open it to see the current import mode. Change imports, background previews and camera presets in **Library → Plug-in Extras → FTPDropbox Settings** in Lightroom Classic. Manage XMP writes under **Catalog Settings → Metadata**.
 
 ## How verification works
 
-- The app compares SHA-256 hashes, checks for changed sources and refuses to overwrite conflicting files. Video matches also require a matching filename. Missing recognized companion files can be added to an existing clip.
-- Photos must reach a dated `raw`, `jpg` or `heif` folder byte-for-byte within the configured wait time (eight minutes by default). If the sorter changes metadata, quarantines a file or takes longer, the app stops before cleanup. The receipt records any copies already made.
-- Before removing originals, the app verifies the whole batch and reads the sources again. Keep the card connected during cleanup. An interruption can leave a partial move or an `MC-Recovery-…` directory. Keep the card intact and use the receipt to locate those files.
-- Check skipped files before formatting a card. Unsupported multi-file formats and shared camera databases can remain on the device.
+Move & Copy compares SHA-256 hashes and refuses to overwrite conflicting files. A video match also requires a matching filename. If an existing clip is missing a recognized companion file, the app can add it without uploading the clip again.
 
-Receipts are local JSON Lines files under `~/Library/Application Support/Move & Copy/Receipts/`. They contain filenames, paths and hashes. Review them before sharing.
+For photos, the app waits for a byte-for-byte match in the sorted library. The default wait is eight minutes. Before Move removes anything, the app verifies the whole batch on the server and reads the originals again. Keep the device connected until cleanup finishes.
+
+Choose **Receipt** after a transfer or **Settings → Transfers → Show receipts in Finder** for past transfers. Receipts are JSON Lines files in `~/Library/Application Support/Move & Copy/Receipts/`. They contain filenames, paths and hashes. Review them before sharing.
+
+## Troubleshooting
+
+| What happened | What to check |
+| --- | --- |
+| The drive doesn’t appear | Check **Settings → Drives** and the camera’s USB mode. In **System Settings → Privacy & Security → Files and Folders**, check removable volume access. Choose **Refresh drives** in the menu bar panel. |
+| The server check fails | Check **System Settings → Privacy & Security → Local Network**, then retry the SSH command above. Confirm the host path and folder names and select **Test connection**. |
+| Photo sorting timed out | Check the receipt, `incoming/` and `quarantine/`. A slow sorter, a rejected file or a metadata change can prevent verification. The originals stay on the device when sorting times out. |
+| Some files remain after Move | Review skipped files before formatting the card. Unselected media, unsupported formats and shared camera databases can remain. |
+| Cleanup was interrupted | Keep the card intact. Some originals may already have been removed. Check the receipt and any `MC-Recovery-…` directory before retrying. |
 
 ## Build from source
 
