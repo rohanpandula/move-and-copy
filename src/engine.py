@@ -168,6 +168,13 @@ def readfile(vol, f, write=None, report=None):
     return h.hexdigest()
 
 
+def server_name():
+    name = HOST.rsplit("@", 1)[-1]
+    if not name:
+        return "your server"
+    return f"{name}:{PORT}" if PORT else name
+
+
 def servercmd():
     require(re.fullmatch(r"(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*@)?[a-zA-Z0-9][a-zA-Z0-9_.-]*", HOST),
             "Set an SSH alias or user@host in Settings.")
@@ -200,7 +207,7 @@ def servercmd():
 
 
 def deadline(signum, frame):
-    raise Problem("The server did not respond. Check the server and rescan before retrying.")
+    raise Problem(f"No response from {server_name()}. Check the connection and rescan before retrying.")
 
 
 class Server:
@@ -231,10 +238,14 @@ class Server:
             result = self.process.stdout.readline()
         finally:
             signal.alarm(0)
-        require(result, "Check Local Network access in System Settings → Privacy & Security, then verify SSH and the library path.")
+        require(
+            result,
+            f"Could not reach {server_name()}. Check Local Network access in System Settings → "
+            "Privacy & Security, then verify SSH and the library path.",
+        )
         value = json.loads(result)
         if isinstance(value, dict) and "error" in value:
-            raise Problem(value["error"])
+            raise Problem(f"{server_name()}: {value['error']}")
         return value
 
     def call(self, *args):
@@ -244,7 +255,7 @@ class Server:
 
     def upload(self, vol, f, p, tick):
         require(
-            self.call("store", p, f["sig"][2], f["sig"][3]) == "ready", "Server did not accept file"
+            self.call("store", p, f["sig"][2], f["sig"][3]) == "ready", f"File not accepted by {server_name()}"
         )
         h = readfile(vol, f, self.process.stdin.write, tick)
         if f.get("hash"):
@@ -604,7 +615,7 @@ def plan_videos(doc, server):
         f = g["files"][0]
         emit(
             event="progress",
-            phase="Checking videos on Unraid",
+            phase=f"Checking videos on {server_name()}",
             file=display(f),
             fraction=i / len(videos),
         )
@@ -642,7 +653,7 @@ def check_videos(doc):
             server.call("ping")
             plan_videos(plan, server)
     except Exception as e:
-        doc["videoError"] = str(e) or "Could not check videos on the server."
+        doc["videoError"] = str(e) or f"Could not check videos on {server_name()}."
     else:
         planned = iter(plan["groups"])
         doc["groups"] = [next(planned) if g["kind"] == "video" else g for g in doc["groups"]]
@@ -717,7 +728,7 @@ def makeplan(doc, groups, s):
                 if f["exists"]:
                     require(
                         f.get("hash") and s.call("hash", f["dest"])[0] == f["hash"],
-                        "Video changed on Unraid. Scan again.",
+                        f"Video changed on {server_name()}. Scan again.",
                     )
                 else:
                     require(not s.call("exists", f["dest"]), "Destination changed. Scan again.")
@@ -747,7 +758,7 @@ def sorted_photos(files, s, timeout=480):
     while remain:
         emit(
             event="progress",
-            phase="Waiting for FTPDropbox to sort",
+            phase=f"Waiting for photo sorting on {server_name()}",
             file=display(remain[0]),
             fraction=1 - len(remain) / total,
         )
@@ -869,6 +880,7 @@ def transfer(doc, mode, move, s, receipt, authorize, timeout=480):
         record(
             log,
             device=v["name"],
+            server=server_name(),
             operation="Move" if move else "Copy",
             selection=mode,
             count=len(files),
@@ -884,7 +896,7 @@ def transfer(doc, mode, move, s, receipt, authorize, timeout=480):
         for i, f in enumerate(files):
             emit(
                 event="progress",
-                phase="Verifying on Unraid",
+                phase=f"Verifying on {server_name()}",
                 file=display(f),
                 path=f["dest"].rsplit("/", 1)[0] + "/",
                 fraction=i / len(files),
@@ -917,7 +929,7 @@ def transfer(doc, mode, move, s, receipt, authorize, timeout=480):
             for f, g in cleanup:
                 require(
                     s.call("check", [verify_map[item["rel"]] for item in g["files"]]),
-                    "Unraid verification lost",
+                    f"Verification lost on {server_name()}",
                 )
                 for entry in g["files"]:
                     if entry is f:
@@ -929,7 +941,7 @@ def transfer(doc, mode, move, s, receipt, authorize, timeout=480):
                 def live_check():
                     require(
                         s.call("check", [verify_map[item["rel"]] for item in g["files"]]),
-                        "Unraid verification lost",
+                        f"Verification lost on {server_name()}",
                     )
 
                 retire(v, f, log, live_check)

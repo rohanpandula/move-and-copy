@@ -1,3 +1,4 @@
+import json
 import os
 import shlex
 import shutil
@@ -115,6 +116,20 @@ class Tests(unittest.TestCase):
                 return h
 
         return Sort()
+
+    def test_server_labels(self):
+        phases = []
+        with patch.object(e, "HOST", "demo-nas"), patch.object(e, "PORT", ""):
+            self.assertEqual(e.server_name(), "demo-nas")
+        with patch.object(e, "HOST", "tester@media.example"), patch.object(e, "PORT", "2222"):
+            with patch.object(e, "emit", side_effect=lambda **row: phases.append(row.get("phase"))):
+                result = self.runjob(e.scan(self.v), move=False, server=self.sorter())
+            with open(result["receipt"]) as receipt:
+                self.assertEqual(json.loads(receipt.readline())["server"], "media.example:2222")
+            for step in ("Checking videos on", "Waiting for photo sorting on", "Verifying on"):
+                self.assertIn(step + " media.example:2222", phases)
+            with e.Server() as server, self.assertRaisesRegex(e.Problem, r"^media\.example:2222: "):
+                server.call("hash", "missing")
 
     def test_full_copy_move(self):
         d = e.scan(self.v)

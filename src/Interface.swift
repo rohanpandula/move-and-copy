@@ -51,7 +51,7 @@ struct Panel: View {
                 CardArt(size: 44)
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Move & Copy").font(.system(size: 18, weight: .semibold))
-                    Text(m.online.isEmpty ? "FTPDropbox on Unraid" : m.online).note()
+                    Text(m.connectionStatus).note()
                 }
                 Spacer()
                 gear
@@ -129,7 +129,7 @@ struct Panel: View {
             if m.selected.photosOn && !m.pics.isEmpty {
                 paths(false)
                 if m.pics.allSatisfy({ $0.files.first?.flag("exists") == true }) {
-                    Text("Photos verified on Unraid in this session.").note().padding(.bottom, 5)
+                    Text("Photos verified on \(m.prefs.serverName) in this session.").note().padding(.bottom, 5)
                 }
             }
             if m.selected == .both && !m.pics.isEmpty && !m.movies.isEmpty { Divider() }
@@ -143,7 +143,7 @@ struct Panel: View {
                     let extras = m.movies.reduce(0) { $0 + max(0, $1.files.count - 1) }
                     heading(
                         quantity(m.movies.count - existing, "new video") + " · " + String(existing)
-                            + " already on Unraid")
+                            + " already on \(m.prefs.serverName)")
                     let missing = m.movies.filter { $0.files.first?.flag("exists") == true }.flatMap {
                         $0.files.dropFirst()
                     }.filter { !$0.flag("exists") }.count
@@ -182,7 +182,7 @@ struct Panel: View {
                                     ForEach(Array(g.files.enumerated()), id: \.offset) { i, f in
                                         Text(
                                             (i == 0 ? "Clip" : (f.str("rel") as NSString).lastPathComponent)
-                                                + (f.flag("exists") ? " · Already on Unraid" : " · To copy")
+                                                + (f.flag("exists") ? " · Already on \(m.prefs.serverName)" : " · To copy")
                                         ).note()
                                     }
                                 }
@@ -198,7 +198,7 @@ struct Panel: View {
             hero
             if !m.groups.isEmpty {
                 Selection(value: $m.selected)
-                heading("Destinations on " + m.prefs.host, amount(m.bytes) + " selected")
+                heading("Destinations on " + m.prefs.serverName, amount(m.bytes) + " selected")
                 Text(m.prefs.library).note().textSelection(.enabled)
                 if m.chosen.isEmpty { Text("No files in this selection.").note() } else { destinations }
             } else {
@@ -219,7 +219,7 @@ struct Panel: View {
                     Text("**Copy** keeps originals on this device.")
                     if !m.prefs.copyOnly && m.volume.flag("writable") {
                         Text(
-                            "**Move** removes all selected originals after verification, including those already on Unraid."
+                            "**Move** removes all selected originals after verification, including those already on \(m.prefs.serverName)."
                         )
                     } else {
                         Text(
@@ -242,7 +242,7 @@ struct Panel: View {
                             Button("Move", role: .destructive) { m.begin(true) }
                         } message: {
                             Text(
-                                "After verification, Move removes all selected originals from this device, including duplicates and matched camera files."
+                                "After verification on \(m.prefs.serverName), Move removes all selected originals from this device, including duplicates and matched camera files."
                             )
                         }.buttonStyle(ButtonLook(primary: true))
                     }
@@ -265,7 +265,8 @@ struct Panel: View {
             HStack(spacing: 12) {
                 CardArt(size: 42)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(phase).font(.system(size: 16, weight: .semibold))
+                    Text(phase == "Copying" ? "Copying to \(m.prefs.serverName)" : phase)
+                        .font(.system(size: 16, weight: .semibold))
                     Text(
                         m.volume.str("name")
                             + (m.screen == .transfer ? (m.moving ? " · Move" : " · Copy") : "")
@@ -350,7 +351,7 @@ struct Panel: View {
                 gear
             }
             if ok {
-                Text(quantity(Int(r.num("count")), "file") + " verified on Unraid").fontWeight(.medium)
+                Text(quantity(Int(r.num("count")), "file") + " verified on \(m.prefs.serverName)").fontWeight(.medium)
                 Text(
                     "\(Int(r.num("new"))) copied · \(Int(r.num("existing"))) already there · "
                         + quantity(Int(r.num("removed")), "original") + " removed"

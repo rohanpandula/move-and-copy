@@ -188,7 +188,7 @@ def serve():
                 ans = check(*args)
             elif op == "check":
                 for p, s in args[0]:
-                    require(check(p, False) == s, "Changed on Unraid: " + p)
+                    require(check(p, False) == s, "File changed: " + p)
                 ans = True
             elif op == "exists":
                 p = args[0]

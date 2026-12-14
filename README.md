@@ -2,7 +2,7 @@
 
 Move & Copy is a macOS menu bar app for importing photos and videos from a camera, memory card or external drive to your own server over SSH. Preview the destination and choose whether to keep the originals on the card. The app skips verified duplicates and checks every transfer.
 
-[**Download Move & Copy 1.3 for Mac**](https://github.com/rohanpandula/move-and-copy/releases/download/v1.3/Move-and-Copy-1.3.dmg) · [Release notes and checksum](https://github.com/rohanpandula/move-and-copy/releases/tag/v1.3)
+[**Download Move & Copy 1.4 for Mac**](https://github.com/rohanpandula/move-and-copy/releases/download/v1.4/Move-and-Copy-1.4.dmg) · [Release notes and checksum](https://github.com/rohanpandula/move-and-copy/releases/tag/v1.4)
 
 **macOS 14+ · Apple silicon and Intel · Signed and notarized**
 
@@ -29,8 +29,6 @@ You can use a Linux server or a compatible NAS. Move & Copy runs a small helper 
 - **SSH** with key-based login, permission to run commands and read/write access to the library.
 - **Python 3.11+** at `/usr/bin/python3` on the server. The Mac app includes its own Python and ExifTool.
 - **Two folders** inside the library, named `incoming/` and `sorted/` by default. Both must exist on the same filesystem as the library root, even for video-only transfers.
-
-In v1.3, “Unraid” in a status message refers to the host you chose in **Settings → Server**. The app works with other servers that meet these requirements.
 
 <details>
 <summary>Filesystem and account details for server administrators</summary>
@@ -60,7 +58,7 @@ mkdir -p /srv/media/incoming /srv/media/sorted
 <details>
 <summary>Need a photo sorter? Set up FTP Camera Dropbox</summary>
 
-FTP Camera Dropbox is a Docker project that sorts both wireless uploads and photos from Move & Copy. The app’s default library name, `FTPDropbox`, is just an example.
+FTP Camera Dropbox is a Docker project that sorts both wireless uploads and photos from Move & Copy.
 
 For a new installation, follow the [quickstart](https://github.com/rohanpandula/FTP-Camera-Dropbox#quickstart). Set `CAMERA_DATA_SOURCE=/srv/media` in the project’s `.env` before starting Docker. For an existing installation, use the current host path in Move & Copy.
 
@@ -75,7 +73,7 @@ For a new installation, follow the [quickstart](https://github.com/rohanpandula/
    ```
 
 2. Open the DMG, drag **Move & Copy** to **Applications** and launch it. Look for the SD card icon in the menu bar.
-3. In **Settings → Server**, enter your SSH host and library path. Leave **Port** blank to use your SSH configuration.
+3. In **Settings → Server**, enter your SSH host and library path. Leave **Port** blank to use your SSH configuration. If you enter `alex@media-server` and port `2222`, the app shows `media-server:2222` when you review and transfer files.
 4. In **Folders**, check the destination preview. If your library uses different folder names, enter them here. **Server → Test connection** checks that the app can open both folders without uploading files.
 5. In **Drives**, turn on **Ignore** for any connected drives you want to skip. Click **Save**.
 

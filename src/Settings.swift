@@ -201,7 +201,7 @@ struct SettingsView: View {
         Section {
             field("SSH host", "Alias or user@host", $draft.host)
             field("Port", "Use SSH configuration", $draft.port)
-            field("Library path", "/mnt/user/FTPDropbox", $draft.library)
+            field("Library path", Preferences().library, $draft.library)
         } header: {
             Text("Connection")
         } footer: {
@@ -225,9 +225,9 @@ struct SettingsView: View {
                 .callout
             ).foregroundStyle(.secondary)
         }
-        Section("FTPDropbox") {
+        Section("Photo sorting") {
             Text(
-                "FTP Camera Dropbox runs on your server and sorts incoming photos into your library. Videos go directly into dated folders."
+                "Photos need a sorter on your server, such as FTP Camera Dropbox. Videos go directly into dated folders."
             )
             Link(
                 "Set up FTP Camera Dropbox ↗",
@@ -251,8 +251,8 @@ struct SettingsView: View {
                 passed = result?.flag("reachable") == true
                 testResult =
                     passed
-                    ? "Connected. Both folders are accessible."
-                    : (result?["message"] as? String ?? "Check SSH access and the library path.")
+                    ? "Connected to \(p.serverName). Both folders are accessible."
+                    : (result?["message"] as? String ?? "Check SSH access to \(p.serverName) and the library path.")
             }
         }
     }

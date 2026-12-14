@@ -18,6 +18,10 @@ final class Agent: ObservableObject {
     @Published private(set) var prefs = Preferences.load()
     private var generation = UUID()
     var configured: Bool { prefs.problem == nil }
+    var connectionStatus: String {
+        if !online.isEmpty { return online }
+        return configured ? "\(prefs.libraryName) on \(prefs.serverName)" : "Set up your server in Settings"
+    }
     var onSettings: () -> Void = {}
     static var workerURL: URL {
         Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/MediaWorker")
@@ -90,11 +94,13 @@ final class Agent: ObservableObject {
         guard !testing else { return }
         let requested = generation
         testing = true
-        online = "Checking server…"
+        online = "Checking \(prefs.serverName)…"
         DispatchQueue.global(qos: .utility).async { [prefs] in
             let success = Agent.request(["health"], prefs: prefs)?.flag("reachable") == true
             let msg =
-                success ? prefs.libraryName + " is reachable" : "Check Local Network access and SSH in Settings"
+                success
+                ? "\(prefs.libraryName) on \(prefs.serverName) is reachable"
+                : "Can’t reach \(prefs.serverName). Check Local Network access and SSH in Settings."
             DispatchQueue.main.async {
                 guard requested == self.generation else { return }
                 self.online = msg
@@ -274,7 +280,7 @@ final class Agent: ObservableObject {
     func retryVideos() {
         guard screen == .choose, !doc.str("videoError").isEmpty else { return }
         screen = .scan
-        status = ["phase": "Checking videos on Unraid"]
+        status = ["phase": "Checking videos on \(prefs.serverName)"]
         run(["check-videos"], doc)
     }
     var otherMedia: Mode? {
@@ -290,7 +296,7 @@ final class Agent: ObservableObject {
         reviews[volume.str("path")] = nil
         moving = move
         screen = .transfer
-        status = ["phase": "Checking FTPDropbox"]
+        status = ["phase": "Checking \(prefs.serverName)"]
         progress = []
         receipt = ""
         detail = ""

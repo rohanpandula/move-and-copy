@@ -39,11 +39,23 @@ swift = (
         let store = UserDefaults.standard
         store.removePersistentDomain(forName: Bundle.main.bundleIdentifier!)
         var fixture = Preferences()
+        precondition(fixture.serverName == "your server")
         fixture.host = "demo-nas"
+        precondition(fixture.serverName == "demo-nas")
+        var alternate = fixture
+        alternate.host = "tester@media.example"
+        alternate.port = "2222"
+        precondition(alternate.serverName == "media.example:2222")
+        precondition(alternate.environment["MC_HOST"] == "tester@media.example")
         fixture.scanAtLaunch = false
-        fixture.save()
+        alternate.scanAtLaunch = false
+        model.settings = true
+        model.closeSettings(alternate)
+        precondition(model.connectionStatus.contains("media.example:2222"))
         model.settings = true
         model.closeSettings(fixture)
+        precondition(model.connectionStatus.contains("demo-nas"))
+        precondition(!model.connectionStatus.contains("media.example"))
         let key = UUID().uuidString
         let drive = ExternalDrive(id:"sample", name:"Test SSD",block:[key],related:[key])
         var edited = fixture

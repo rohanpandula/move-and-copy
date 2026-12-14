@@ -3,7 +3,7 @@ import Foundation
 struct Preferences: Equatable {
     var host = ""
     var port = ""
-    var library = "/mnt/user/FTPDropbox"
+    var library = "/srv/media"
     var inbox = "incoming"
     var sorted = "sorted"
     var clips = "video"
@@ -57,6 +57,11 @@ struct Preferences: Equatable {
     }
 
     var identifiers: String { excluded.sorted().joined(separator: ",") }
+    var serverName: String {
+        let name = host.components(separatedBy: "@").last ?? ""
+        guard !name.isEmpty else { return "your server" }
+        return port.isEmpty ? name : name + ":" + port
+    }
     var libraryName: String { (library as NSString).lastPathComponent }
     var route: [String] { [host, port, library, inbox, sorted, clips] }
 

@@ -17,13 +17,13 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>MoveCopy</string>
 <key>CFBundleName</key><string>Move &amp; Copy</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.3</string>
-<key>CFBundleVersion</key><string>5</string>
+<key>CFBundleShortVersionString</key><string>1.4</string>
+<key>CFBundleVersion</key><string>6</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>LSUIElement</key><true/>
 <key>LSMultipleInstancesProhibited</key><true/>
-<key>NSRemovableVolumesUsageDescription</key><string>Read connected photos and videos. Move removes selected originals only after verification on Unraid.</string>
-<key>NSLocalNetworkUsageDescription</key><string>Copy and verify media in FTPDropbox on Unraid.</string>
+<key>NSRemovableVolumesUsageDescription</key><string>Read connected photos and videos. Move removes selected originals only after verification on your server.</string>
+<key>NSLocalNetworkUsageDescription</key><string>Copy photos and videos to your configured server and verify the files there.</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
