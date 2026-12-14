@@ -1,4 +1,5 @@
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -87,6 +88,7 @@ class Tests(unittest.TestCase):
                 + ");runpy.run_path("
                 + repr(str(e.HERE / "library.py"))
                 + ',run_name="__main__")',
+                e.INBOX, e.SORTED, e.CLIPS,
             ],
         ).start()
 
@@ -105,7 +107,7 @@ class Tests(unittest.TestCase):
         class Sort(e.Server):
             def upload(self, v, f, p, tick):
                 h = super().upload(v, f, p, tick)
-                if p.startswith("incoming/"):
+                if p.startswith(e.INBOX + "/"):
                     dst = outer.jpg / "photo.jpg"
                     (outer.remote / p).rename(dst)
                     if damage:
@@ -320,9 +322,56 @@ class Tests(unittest.TestCase):
             self.assertEqual(original_servercmd()[-2], "camera-nas")
             with patch.object(e, "HOST", "-V"):
                 self.assertRaises(e.Problem, original_servercmd)
-            for folder in ["", "relative", "/data/../FTPDropbox", "/wrong"]:
+            for folder in ["", "relative", "/data/../FTPDropbox", "/"]:
                 with patch.object(e, "REMOTE", folder):
                     self.assertRaises(e.Problem, original_servercmd)
+
+    def test_custom_destinations(self):
+        with (patch.object(e, "INBOX", "New photos"), patch.object(e, "SORTED", "My library"),
+              patch.object(e, "CLIPS", "Camera's [clips]"), patch.object(e, "PORT", "3022"),
+              patch.object(e, "HOST", "my-server"), patch.object(e, "REMOTE", "/srv/My library")):
+            cmd = original_servercmd()
+            self.assertEqual(cmd[-4:-1], ["-p", "3022", "my-server"])
+            self.assertEqual(shlex.split(cmd[-1])[-3:], [e.INBOX, e.SORTED, e.CLIPS])
+            self.inc.rename(self.remote / e.INBOX)
+            (self.remote / "sorted").rename(self.remote / e.SORTED)
+            self.jpg = self.remote / e.SORTED / "2026-12-06/jpg"
+            self.vid = self.jpg.parent / e.CLIPS
+            with e.Server() as server:
+                self.assertTrue(server.call("ping"))
+            copied = self.runjob(e.scan(self.v), move=False, server=self.sorter())
+            self.assertEqual(copied["new"], 4)
+            self.assertEqual((self.jpg / self.photo.name).read_bytes(), self.photo.read_bytes())
+            for item in (self.clip, self.xml, self.thumb):
+                self.assertEqual((self.vid / item.name).read_bytes(), item.read_bytes())
+            moved = self.runjob(e.scan(self.v))
+            self.assertEqual((moved["removed"], moved["new"]), (4, 0))
+
+    def test_old_thumbnails_are_not_photos(self):
+        (self.vid / "thumbnail.jpg").write_bytes(self.photo.read_bytes())
+        with patch.object(e, "CLIPS", "movies"):
+            result = self.runjob(e.scan(self.v), mode="photo", server=self.sorter())
+            self.assertEqual(result["new"], 1)
+            self.assertTrue((self.jpg / "photo.jpg").exists())
+
+    def test_settings_validation(self):
+        with patch.object(e, "HOST", "nas"), patch.object(e, "REMOTE", "/srv/pictures"):
+            for key, value in [("INBOX", "../other"), ("INBOX", "Sorted"), ("CLIPS", "raw"),
+                               ("CLIPS", "bad/name"), ("SORTED", ".hidden"), ("PORT", "65536"),
+                               ("PORT", "-v"), ("PORT", "0")]:
+                with patch.object(e, key, value):
+                    self.assertRaises(e.Problem, original_servercmd)
+
+    def test_camera_scope(self):
+        extra = self.vol / "outside.jpg"
+        extra.write_bytes(Photo.read_bytes())
+        self.assertEqual(len(e.scan(self.v)["groups"]), 3)
+        with patch.object(e, "CAMERA_ONLY", True):
+            self.preexisting()
+            doc = e.scan(self.v)
+            self.assertEqual(len(doc["groups"]), 2)
+            self.assertEqual(self.runjob(doc)["removed"], 4)
+            self.assertTrue(extra.exists())
 
     def test_drive_id(self):
         def fake(verb, node):
@@ -345,6 +394,8 @@ class Tests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(e.Problem, "Excluded drive"):
                 original_volume("/Volumes/different-name")
+            info = original_volume("/Volumes/different-name", inspect=True)
+            self.assertIn("BLOCKED-DRIVE", info["related"])
 
     def test_hardlink(self):
         os.link(self.photo, self.vol / "second.jpg")

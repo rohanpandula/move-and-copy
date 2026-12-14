@@ -5,7 +5,7 @@ import SwiftUI
 final class FloatingPanel: NSPanel {
     override var canBecomeKey: Bool { true }
 }
-@main final class App: NSObject, NSApplicationDelegate {
+@main final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     static func main() {
         signal(SIGPIPE, SIG_IGN)
         let app = NSApplication.shared
@@ -19,10 +19,15 @@ final class FloatingPanel: NSPanel {
     var host: NSHostingView<Panel>!
     let model = Agent()
     var timer: Timer?
+    var settingsWindow: NSWindow?
+    private var saved: Preferences?
+    private var keyMonitor: Any?
+
     var listeners = [NSObjectProtocol]()
     func applicationDidFinishLaunching(_ n: Notification) {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.button?.image = NSImage(systemSymbolName: "sdcard", accessibilityDescription: "Move & Copy")
+        item.button?.image = NSImage(
+            systemSymbolName: "sdcard", accessibilityDescription: "Move & Copy")
         item.button?.toolTip = "Move & Copy"
         item.button?.target = self
         item.button?.action = #selector(toggle)
@@ -50,6 +55,31 @@ final class FloatingPanel: NSPanel {
         panel.contentView = scroll
         model.onShow = { [weak self] in self?.show() }
         model.onHide = { [weak self] in self?.panel.orderOut(nil) }
+        model.onSettings = { [weak self] in self?.openSettings() }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+                let key = event.charactersIgnoringModifiers
+            else { return event }
+            if key == "," {
+                self.openSettings()
+                return nil
+            }
+            if let window = self.settingsWindow {
+                if key == "w" {
+                    window.performClose(nil)
+                    return nil
+                }
+                if let selector = [
+                    "a": #selector(NSText.selectAll(_:)), "c": #selector(NSText.copy(_:)),
+                    "v": #selector(NSText.paste(_:)), "x": #selector(NSText.cut(_:)),
+                ][key],
+                    NSApp.sendAction(selector, to: nil, from: nil)
+                {
+                    return nil
+                }
+            }
+            return event
+        }
         let nc = NSWorkspace.shared.notificationCenter
         for name in [
             NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification,
@@ -64,21 +94,52 @@ final class FloatingPanel: NSPanel {
                         if let old = note.userInfo?[NSWorkspace.oldVolumeURLUserInfoKey] as? URL {
                             self?.model.unmount(old.path)
                         }
-                        self?.model.detect(url, auto: true)
+                        if let self { self.model.detect(url, auto: self.model.prefs.scanOnConnect) }
                     }
                 })
         }
         if model.configured && Agent.dependencies {
             model.discover()
         } else {
-            model.settings = true
-            show()
+            openSettings()
         }
         timer = Timer.scheduledTimer(withTimeInterval: 0.16, repeats: true) { [weak self] _ in
             guard let self = self, self.panel.isVisible else { return }
             self.position()
         }
         if CommandLine.arguments.contains("--show") { show() }
+    }
+    func openSettings() {
+        guard !model.busy else { return }
+        if let window = settingsWindow {
+            NSApp.activate()
+            window.makeKeyAndOrderFront(nil)
+            return
+        }
+        panel.orderOut(nil)
+        model.settings = true
+        let view = SettingsView(draft: model.prefs, page: model.configured ? .general : .server) {
+            [weak self] next in
+            self?.saved = next
+            self?.settingsWindow?.close()
+        }
+        let window = NSWindow(contentViewController: NSHostingController(rootView: view))
+        window.title = "Move & Copy Settings"
+        window.styleMask = [.titled, .closable, .resizable, .miniaturizable]
+        window.setContentSize(NSSize(width: 740, height: min(615, (NSScreen.main?.visibleFrame.height ?? 700) - 65)))
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        window.center()
+        settingsWindow = window
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+    }
+    func windowWillClose(_ notification: Notification) {
+        guard notification.object as? NSWindow === settingsWindow else { return }
+        settingsWindow = nil
+        let next = saved
+        saved = nil
+        model.closeSettings(next)
     }
     func position() {
         guard let screen = item.button?.window?.screen ?? NSScreen.main else { return }
@@ -96,6 +157,10 @@ final class FloatingPanel: NSPanel {
         }
     }
     func show() {
+        if settingsWindow != nil {
+            openSettings()
+            return
+        }
         if model.screen == .idle { model.health() }
         position()
         panel.makeKeyAndOrderFront(nil)

@@ -13,6 +13,8 @@ import sys
 import uuid
 from collections import defaultdict
 
+INBOX, SORTED, CLIPS = "incoming", "sorted", "video"
+
 
 def require(cond, msg):
     if not cond:
@@ -58,7 +60,7 @@ def folder(path, make=False):
 
 
 def checkpath(p):
-    require(p.startswith("sorted/") and len(p.split("/")) >= 3, "Outside sorted library")
+    require(p.startswith(SORTED + "/") and len(p.split("/")) >= 3, "Outside sorted library")
     return p.rsplit("/", 1)[0], leaf(p.split("/")[-1])
 
 
@@ -90,9 +92,9 @@ def fail(e):
 def index(sizes):
     sizes = set(sizes)
     result = defaultdict(list)
-    with folder("sorted"):
+    with folder(SORTED):
         pass
-    for root, dirs, names in os.walk("sorted", onerror=fail):
+    for root, dirs, names in os.walk(SORTED, onerror=fail):
         dirs[:] = [
             d for d in dirs if not d.startswith(".") and not os.path.islink(os.path.join(root, d))
         ]
@@ -126,11 +128,11 @@ def send(obj):
 def store(p, size, stamp, stream):
     parent, name = p.rsplit("/", 1)
     leaf(name)
-    if parent != "incoming":
-        require(re.fullmatch(r"sorted/\d{4}-\d\d-\d\d/video", parent), "Invalid video destination")
+    if parent != INBOX:
+        require(re.fullmatch(re.escape(SORTED) + r"/\d{4}-\d\d-\d\d/" + re.escape(CLIPS), parent), "Invalid video destination")
         datetime.date.fromisoformat(parent.split("/")[1])
     require(0 < size < 2**50, "Invalid media length")
-    with folder(parent, parent != "incoming") as fd:
+    with folder(parent, parent != INBOX) as fd:
         tmp = ".tmp.move-copy-" + uuid.uuid4().hex + ".part"
         with os.fdopen(
             os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o664, dir_fd=fd), "wb"
@@ -192,7 +194,7 @@ def serve():
                 p = args[0]
                 parent, name = p.rsplit("/", 1)
                 leaf(name)
-                require(parent == "incoming" or parent.startswith("sorted/"), "Invalid folder")
+                require(parent == INBOX or parent.startswith(SORTED + "/"), "Invalid folder")
                 try:
                     with folder(parent) as fd:
                         ans = any(n.casefold() == name.casefold() for n in os.listdir(fd))
@@ -205,7 +207,7 @@ def serve():
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 ans = True
             elif op == "ping":
-                with folder("incoming"), folder("sorted"):
+                with folder(INBOX), folder(SORTED):
                     pass
                 ans = True
             else:
@@ -217,4 +219,6 @@ def serve():
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        INBOX, SORTED, CLIPS = map(leaf, sys.argv[1:])
     serve()

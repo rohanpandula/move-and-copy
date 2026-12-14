@@ -23,6 +23,11 @@ HERE = Path(__file__).resolve().parent
 EXCLUDED = {s.strip().upper() for s in os.getenv("MC_EXCLUDED", "").split(",") if s.strip()}
 REMOTE = os.getenv("MC_LIBRARY", "").strip()
 HOST = os.getenv("MC_HOST", "").strip()
+PORT = os.getenv("MC_PORT", "").strip()
+INBOX = os.getenv("MC_INBOX", "incoming")
+SORTED = os.getenv("MC_SORTED", "sorted")
+CLIPS = os.getenv("MC_CLIPS", "video")
+CAMERA_ONLY = os.getenv("MC_CAMERA_ONLY") == "1"
 EXIFTOOL = HERE / "ExifTool" / "exiftool"
 PHOTO = set("raf arw nef cr2 cr3 dng orf rw2 pef srw jpg jpeg heic heif hif".split())
 VIDEO = set("mov mp4 m4v mts m2ts avi mkv mxf insv mpg mpeg crm braw r3d".split())
@@ -54,7 +59,7 @@ def ids(info):
     return {str(info.get(k, "")).upper() for k in ("VolumeUUID", "DiskUUID")}
 
 
-def volume(path):
+def volume(path, inspect=False):
     root = Path(path)
     require(
         root.parent == Path("/Volumes") and not root.is_symlink() and os.path.ismount(root),
@@ -69,12 +74,16 @@ def volume(path):
         and not d.get("APFSSnapshot"),
         "Not an external physical disk",
     )
-    require(not (ids(d) & EXCLUDED) and d.get("VolumeName", "").upper() != "PMHOME", "Excluded disk")
+    require(d.get("VolumeName", "").upper() != "PMHOME", "Excluded disk")
+    related = ids(d)
+    block = related.copy()
+    require(inspect or not related & EXCLUDED, "Excluded disk")
     stores = [p["APFSPhysicalStore"] for p in d.get("APFSPhysicalStores", [])] or [
         d["DeviceIdentifier"]
     ]
     for node in stores:
         x = disk("info", node)
+        block.update(ids(x))
         whole = x.get("ParentWholeDisk") or node
         phys = disk("info", whole)
         require(
@@ -84,9 +93,14 @@ def volume(path):
         partitions = disk("list", whole).get("AllDisksAndPartitions", [])
         require(partitions, "Cannot identify physical disk")
         for part in partitions:
-            require(
-                not any(ids(item) & EXCLUDED for item in [part] + part.get("Partitions", [])), "Excluded drive"
-            )
+            for item in [part] + part.get("Partitions", []):
+                related.update(ids(item))
+    related.update(block)
+    require(inspect or not related & EXCLUDED, "Excluded drive")
+    if inspect:
+        # Return disk identifiers only. Inspection never enumerates files.
+        return dict(name=d.get("VolumeName") or root.name, path=path,
+                    related=sorted(related - {""}), block=sorted(block - {""}))
     identity = d.get("VolumeUUID") or d.get("DiskUUID", "")
     return dict(
         path=path,
@@ -157,9 +171,15 @@ def readfile(vol, f, write=None, report=None):
 def servercmd():
     require(re.fullmatch(r"(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*@)?[a-zA-Z0-9][a-zA-Z0-9_.-]*", HOST),
             "Set an SSH alias or user@host in Settings.")
-    require(REMOTE.startswith("/") and ".." not in Path(REMOTE).parts
-            and Path(REMOTE).name == "FTPDropbox" and not re.search(r"[\x00-\x1f]", REMOTE),
-            "Set the absolute path to the FTPDropbox folder in Settings.")
+    require(REMOTE.startswith("/") and Path(REMOTE).name and ".." not in Path(REMOTE).parts
+            and not re.search(r"[\x00-\x1f]", REMOTE),
+            "Set an absolute library path in Settings.")
+    require(not PORT or (re.fullmatch("[0-9]{1,5}", PORT) and 1 <= int(PORT) <= 65535),
+            "Enter an SSH port between 1 and 65535.")
+    for name in (INBOX, SORTED, CLIPS):
+        require(leaf(name) == name.strip() and len(name.encode()) <= 255, "Invalid folder name")
+    require(len({INBOX.casefold(), SORTED.casefold(), "quarantine"}) == 3
+            and CLIPS.casefold() not in {"raw", "jpg", "heif"}, "Conflicting folder names")
     script = (HERE / "library.py").read_text()
     return [
         "/usr/bin/ssh",
@@ -169,12 +189,13 @@ def servercmd():
         "-oConnectTimeout=8",
         "-oServerAliveInterval=10",
         "-oServerAliveCountMax=3",
+        *(["-p", PORT] if PORT else []),
         HOST,
         "cd "
         + shlex.quote(REMOTE)
         + " || exit 1; if [ \"$(id -u)\" = 0 ]; then set -- /usr/bin/setpriv --reuid=nobody --regid=users --clear-groups; else set --; fi; "
         + 'exec "$@" /usr/bin/python3 -I -B -c '
-        + shlex.quote(script),
+        + shlex.join([script, INBOX, SORTED, CLIPS]),
     ]
 
 
@@ -334,6 +355,9 @@ def media_entries(v):
         raise e
 
     for path, dirs, names in os.walk(root, onerror=error, followlinks=False):
+        if CAMERA_ONLY and Path(path) == root:
+            dirs[:] = [d for d in dirs if d.casefold() in {"dcim", "private"}]
+            names = []
         dirs[:] = [
             d
             for d in dirs
@@ -518,7 +542,7 @@ def inventory(v):
             if not date:
                 date = dt.datetime.fromtimestamp(f["sig"][3] / 1e9).date().isoformat()
             cat = (
-                "video"
+                CLIPS
                 if kind == "video"
                 else "jpg"
                 if ext(p) in ("jpg", "jpeg")
@@ -535,12 +559,19 @@ def display(f):
 
 
 def target(g):
-    return "sorted/" + g["day"] + "/" + g["category"]
+    return SORTED + "/" + g["day"] + "/" + g["category"]
 
 
 def walkgroups(groups):
     for g in groups:
         yield from g["files"]
+
+
+def sorted_photo(path):
+    # An old video folder can still contain JPEG thumbnails after a routing change.
+    parts = path.split("/")
+    return (len(parts) == 4 and parts[0] == SORTED and parts[2] in {"raw", "jpg", "heif"}
+            and ext(Path(path)) in PHOTO)
 
 
 def found(server, index, v, f, kind, progress=None):
@@ -549,11 +580,11 @@ def found(server, index, v, f, kind, progress=None):
         opts = [
             p
             for p in opts
-            if re.fullmatch(r"sorted/\d{4}-\d{2}-\d{2}/video/[^/]+", p)
+            if re.fullmatch(re.escape(SORTED) + r"/\d{4}-\d{2}-\d{2}/" + re.escape(CLIPS) + "/[^/]+", p)
             and Path(p).name.casefold() == display(f).casefold()
         ]
     else:
-        opts = [p for p in opts if "/video/" not in p and ext(Path(p)) in PHOTO]
+        opts = [p for p in opts if sorted_photo(p)]
     if not opts:
         return None
     f["hash"] = readfile(v, f, report=progress)
@@ -702,7 +733,7 @@ def makeplan(doc, groups, s):
                 f.update(exists=True, dest=p)
                 continue
             name = leaf(display(f))
-            dest = "incoming/" + name
+            dest = INBOX + "/" + name
             if dest.casefold() in pending or s.call("exists", dest):
                 raise Problem("Another file uses " + dest + ". Wait for sorting, then rescan.")
             pending[dest.casefold()] = True
@@ -710,7 +741,7 @@ def makeplan(doc, groups, s):
 
 
 def sorted_photos(files, s, timeout=480):
-    remain = [f for f in files if f["dest"].startswith("incoming/")]
+    remain = [f for f in files if f["dest"].startswith(INBOX + "/")]
     total = len(remain)
     end = time.monotonic() + timeout
     while remain:
@@ -723,7 +754,7 @@ def sorted_photos(files, s, timeout=480):
         index = s.call("index", list({f["sig"][2] for f in remain}))
         for f in list(remain):
             for p in index.get(str(f["sig"][2]), []):
-                if "/video/" in p or ext(Path(p)) not in PHOTO:
+                if not sorted_photo(p):
                     continue
                 if s.call("hash", p)[0] == f["hash"]:
                     f["dest"] = p
@@ -734,7 +765,7 @@ def sorted_photos(files, s, timeout=480):
                 time.monotonic() < end,
                 "No exact sorted copy of "
                 + display(remain[0])
-                + ". Check incoming, quarantine or metadata changes.",
+                + f". Check {INBOX}, quarantine or metadata changes.",
             )
             time.sleep(3)
 
@@ -953,9 +984,9 @@ def main():
         require(plistlib.loads(plistlib.dumps({"ok": True}))["ok"], "Plist parser failed")
         emit(event="self-test", python=sys.version.split()[0], exiftool=version)
         return
-    if cmd == "probe":
+    if cmd in ("probe", "identify"):
         try:
-            v = volume(sys.argv[2])
+            v = volume(sys.argv[2], inspect=True) if cmd == "identify" else volume(sys.argv[2])
         except Exception:
             return
         emit(event="device", vol=v)
@@ -975,10 +1006,13 @@ def main():
         emit(event="scan", doc=check_videos(obj))
         return
     require(cmd in ("move", "copy"), "Unknown action")
+    minutes = int(os.getenv("MC_SORT_MINUTES", "8"))
+    require(1 <= minutes <= 120, "Invalid sorter wait time")
+    require(cmd != "move" or os.getenv("MC_COPY_ONLY") != "1", "Move is disabled in Settings.")
     receipt = logpath()
     emit(event="receipt", receipt=str(receipt))
     with Server() as s:
-        emit(**transfer(obj, sys.argv[2], cmd == "move", s, receipt, authorize))
+        emit(**transfer(obj, sys.argv[2], cmd == "move", s, receipt, authorize, timeout=minutes * 60))
 
 
 if __name__ == "__main__":

@@ -119,24 +119,6 @@ struct Selection: View {
         }.padding(3).background(Color.black.opacity(0.073), in: RoundedRectangle(cornerRadius: 11))
     }
 }
-struct ToggleRow: View {
-    var text: String
-    @Binding var on: Bool
-    var body: some View {
-        HStack {
-            Text(text)
-            Spacer()
-            Button {
-                on.toggle()
-            } label: {
-                Capsule().fill(on ? blue : Color.gray.opacity(0.37)).frame(width: 34, height: 20)
-                    .overlay(alignment: on ? .trailing : .leading) {
-                        Circle().fill(.white).padding(2).shadow(color: .black.opacity(0.13), radius: 1, y: 1)
-                    }
-            }.buttonStyle(.plain).accessibilityLabel(text)
-        }.frame(height: 32)
-    }
-}
 extension View {
     func insetBox() -> some View {
         self.padding(.horizontal, 12).padding(.vertical, 4).background(

@@ -15,12 +15,10 @@ enum Screen { case idle, scan, choose, transfer, done, error }
 final class Agent: ObservableObject {
     @Published var screen: Screen = .idle
     @Published var online: String = ""
-    @Published var host = UserDefaults.standard.string(forKey: "host") ?? ""
-    @Published var library = UserDefaults.standard.string(forKey: "library") ?? "/mnt/user/FTPDropbox"
-    @Published var excluded = UserDefaults.standard.string(forKey: "excluded") ?? ""
-    @Published var setupError = ""
+    @Published private(set) var prefs = Preferences.load()
     private var generation = UUID()
-    var configured: Bool { !(UserDefaults.standard.string(forKey: "host") ?? "").isEmpty }
+    var configured: Bool { prefs.problem == nil }
+    var onSettings: () -> Void = {}
     static var workerURL: URL {
         Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/MediaWorker")
     }
@@ -28,112 +26,85 @@ final class Agent: ObservableObject {
         let fm = FileManager.default
         return fm.isExecutableFile(atPath: workerURL.path)
             && fm.isExecutableFile(atPath: "/usr/bin/perl")
-            && fm.isReadableFile(atPath: Bundle.main.resourceURL!.appendingPathComponent("ExifTool/exiftool").path)
+            && fm.isReadableFile(
+                atPath: Bundle.main.resourceURL!.appendingPathComponent("ExifTool/exiftool").path)
     }
     func discover() {
-        for url in FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: []) ?? [] {
-            detect(url, auto: true)
+        for url in FileManager.default.mountedVolumeURLs(
+            includingResourceValuesForKeys: nil, options: []) ?? []
+        {
+            detect(url, auto: prefs.scanAtLaunch)
         }
     }
-    func configure() {
-        let prefs = UserDefaults.standard
-        let values = [("host",host), ("library",library), ("excluded",excluded)]
-        guard values.contains(where: { (prefs.string(forKey: $0.0) ?? "") != $0.1 }) else {
-            settings = false
-            if !pending.isEmpty && screen == .idle {reset()}
-            else if screen == .idle { health() }
-            return
-        }
-        for (key, value) in values { prefs.set(value, forKey:key) }
-        generation = UUID()
-        testing = false
-        devices.removeAll()
-        reviews.removeAll()
-        lastSelection.removeAll()
-        pending.removeAll()
-        probes.removeAll()
+
+    func closeSettings(_ updated: Preferences?) {
+        guard settings, !busy else { return }
         settings = false
-        doc = [:]
-        volume = [:]
-        screen = .idle
-        health()
-        discover()
+        if let next = updated {
+            let old = prefs
+            next.save()
+            prefs = next
+            if old.route != next.route || old.cameraOnly != next.cameraOnly
+                || old.excluded != next.excluded
+            {
+                generation = UUID()
+                testing = false
+                online = ""
+                devices.removeAll()
+                reviews.removeAll()
+                lastSelection.removeAll()
+                pending.removeAll()
+                probes.removeAll()
+                doc = [:]
+                volume = [:]
+                screen = .idle
+                discover()
+            } else if old.media != next.media && screen == .choose {
+                selectAvailable(next.media)
+            }
+            if !next.scanOnConnect { pending.removeAll() }
+        }
+        if screen == .idle && !pending.isEmpty { reset() } else { onShow() }
     }
-    func dismissSettings(save: Bool) {
-        setupError = ""
-        if !save {
-            host = UserDefaults.standard.string(forKey:"host") ?? ""
-            library = UserDefaults.standard.string(forKey:"library") ?? "/mnt/user/FTPDropbox"
-            excluded = UserDefaults.standard.string(forKey:"excluded") ?? ""
-            settings = false
-            if screen == .idle && !pending.isEmpty {reset()}
-            return
-        }
-        host = host.trimmingCharacters(in:.whitespacesAndNewlines)
-        library = library.trimmingCharacters(in:.whitespacesAndNewlines)
-        guard host.range(of: #"^(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*@)?[a-zA-Z0-9][a-zA-Z0-9_.-]*$"#, options:.regularExpression) != nil else {
-            setupError = "Enter an SSH alias or user@host."
-            return
-        }
-        guard library.hasPrefix("/"), (library as NSString).lastPathComponent == "FTPDropbox",
-              !(library as NSString).pathComponents.contains("..") else {
-            setupError = "Use an absolute server path ending in /FTPDropbox."
-            return
-        }
-        let ids = excluded.split(separator:",").map { $0.trimmingCharacters(in:.whitespaces) }
-        guard ids.allSatisfy({ UUID(uuidString:$0) != nil }) else {
-            setupError = "Use a comma-separated list of volume UUIDs."
-            return
-        }
-        guard Self.dependencies else {
-            setupError = "The media helper is unavailable. Reinstall Move & Copy."
-            return
-        }
-        configure()
-        if screen == .choose { selectAvailable(preferred) }
+
+    static func request(_ args: [String], prefs: Preferences) -> J? {
+        let p = worker(args, prefs: prefs)
+        let out = Pipe()
+        p.standardOutput = out
+        guard (try? p.run()) != nil else { return nil }
+        let bytes = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return try? JSONSerialization.jsonObject(with: bytes) as? J
     }
+
     private var testing = false
     func health() {
-        guard Self.dependencies else {online = "Media helper unavailable"; return}
-        guard configured else {online = "Set up your server in Settings"; return}
+        guard Self.dependencies else {
+            online = "Media helper unavailable"
+            return
+        }
+        guard configured else {
+            online = "Set up your server in Settings"
+            return
+        }
         guard !testing else { return }
         let requested = generation
         testing = true
         online = "Checking server…"
-        DispatchQueue.global(qos: .utility).async {
-            let p = Agent.worker(["health"])
-            let out = Pipe()
-            p.standardOutput = out
-            var success = false
-            do {
-                try p.run()
-                let bytes = out.fileHandleForReading.readDataToEndOfFile()
-                p.waitUntilExit()
-                if let obj = try? JSONSerialization.jsonObject(with: bytes) as? J {
-                    success = obj.flag("reachable")
-                    if !success {NSLog("Server health check failed: %@",obj.str("message"))}
-                } else {NSLog("Health helper exit %d",p.terminationStatus)}
-            } catch {NSLog("Could not start helper: %@",error.localizedDescription)}
-            let msg = success ? "FTPDropbox is reachable" : "Check SSH access and the library path"
+        DispatchQueue.global(qos: .utility).async { [prefs] in
+            let success = Agent.request(["health"], prefs: prefs)?.flag("reachable") == true
+            let msg =
+                success ? prefs.libraryName + " is reachable" : "Check SSH access and the library path"
             DispatchQueue.main.async {
-                guard requested == self.generation else {return}
+                guard requested == self.generation else { return }
                 self.online = msg
                 self.testing = false
                 NSLog("Move & Copy connectivity check: %@", msg)
             }
         }
     }
-    @Published var settings = false
+    var settings = false
     @Published var selected: Mode = .both
-    @Published var preferred =
-        Mode(rawValue: UserDefaults.standard.object(forKey: "media") as? Int ?? 2) ?? .both
-    { didSet { UserDefaults.standard.set(preferred.rawValue, forKey: "media") } }
-    @Published var graph = UserDefaults.standard.object(forKey: "graph") as? Bool ?? true {
-        didSet { UserDefaults.standard.set(graph, forKey: "graph") }
-    }
-    @Published var time = UserDefaults.standard.object(forKey: "eta") as? Bool ?? true {
-        didSet { UserDefaults.standard.set(time, forKey: "eta") }
-    }
     @Published var status: J = [:]
     @Published var receipt = ""
     @Published var progress = [Double]()
@@ -171,15 +142,10 @@ final class Agent: ObservableObject {
         if model == "ILCE-7RM6" { return "Sony α7R VI" }
         return model.isEmpty ? volume.str("name") : model
     }
-    static func worker(_ args: [String]) -> Process {
+    static func worker(_ args: [String], prefs: Preferences) -> Process {
         let p = Process()
         p.executableURL = workerURL
-        let prefs = UserDefaults.standard
-        var env = ProcessInfo.processInfo.environment
-        env["MC_HOST"] = prefs.string(forKey:"host") ?? ""
-        env["MC_LIBRARY"] = prefs.string(forKey:"library") ?? ""
-        env["MC_EXCLUDED"] = prefs.string(forKey:"excluded") ?? ""
-        p.environment = env
+        p.environment = ProcessInfo.processInfo.environment.merging(prefs.environment) { _, new in new }
         p.arguments = args
         p.standardError = FileHandle.standardError
         return p
@@ -193,18 +159,14 @@ final class Agent: ObservableObject {
         else { return }
         let token = UUID()
         probes[path] = token
-        DispatchQueue.global(qos: .utility).async {
-            defer { DispatchQueue.main.async { if self.probes[path] == token { self.probes[path] = nil } } }
-            guard let info = try? u.resourceValues(forKeys: [.volumeIsLocalKey]), info.volumeIsLocal == true
+        DispatchQueue.global(qos: .utility).async { [prefs] in
+            defer {
+                DispatchQueue.main.async { if self.probes[path] == token { self.probes[path] = nil } }
+            }
+            guard let info = try? u.resourceValues(forKeys: [.volumeIsLocalKey]),
+                info.volumeIsLocal == true
             else { return }
-            let p = Agent.worker(["probe", path])
-            let out = Pipe()
-            p.standardOutput = out
-            guard (try? p.run()) != nil else { return }
-            let data = out.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit()
-            guard let row = try? JSONSerialization.jsonObject(with: data) as? J, let v = row["vol"] as? J
-            else { return }
+            guard let v = Agent.request(["probe", path], prefs: prefs)?["vol"] as? J else { return }
             DispatchQueue.main.async {
                 guard self.probes[path] == token && self.devices[path] == nil else { return }
                 self.devices[path] = v
@@ -213,7 +175,7 @@ final class Agent: ObservableObject {
                         self.scan(v)
                     } else {
                         self.pending.append(v)
-                        self.onShow()
+                        if !self.settings { self.onShow() }
                     }
                 }
             }
@@ -267,7 +229,7 @@ final class Agent: ObservableObject {
         }
     }
     func scan(_ v: J) {
-        guard !busy && !committing && devices[v.str("path")] != nil else { return }
+        guard !settings && !busy && !committing && devices[v.str("path")] != nil else { return }
         reviews[v.str("path")] = nil
         lastSelection[v.str("path")] = nil
         settings = false
@@ -275,7 +237,7 @@ final class Agent: ObservableObject {
         volume = v
         sourceDisconnected = false
         receipt = ""
-        selected = preferred
+        selected = prefs.media
         screen = .scan
         pending.removeAll { $0.str("path") == v.str("path") }
         status = ["phase": "Looking for photos and videos"]
@@ -283,18 +245,25 @@ final class Agent: ObservableObject {
         run(["scan"], v)
     }
     func selectAvailable(_ choice: Mode) {
-        if pics.isEmpty && !movies.isEmpty { selected = .videos }
-        else if movies.isEmpty && !pics.isEmpty { selected = .photos }
-        else { selected = choice }
+        if pics.isEmpty && !movies.isEmpty {
+            selected = .videos
+        } else if movies.isEmpty && !pics.isEmpty {
+            selected = .photos
+        } else {
+            selected = choice
+        }
     }
     func review(_ v: J, choice: Mode? = nil) {
         let path = v.str("path")
-        guard !busy && !committing, let device = devices[path] else { return }
-        guard let saved = reviews[path] else { scan(device); return }
+        guard !settings && !busy && !committing, let device = devices[path] else { return }
+        guard let saved = reviews[path] else {
+            scan(device)
+            return
+        }
         volume = device
         sourceDisconnected = false
         doc = saved
-        selectAvailable(choice ?? lastSelection[path] ?? preferred)
+        selectAvailable(choice ?? lastSelection[path] ?? prefs.media)
         receipt = ""
         detail = ""
         settings = false
@@ -314,7 +283,10 @@ final class Agent: ObservableObject {
         return nil
     }
     func begin(_ move: Bool) {
-        guard screen == .choose && available && (!move || volume.flag("writable")) else { return }
+        guard
+            screen == .choose && available && !settings
+                && (!move || (!prefs.copyOnly && volume.flag("writable")))
+        else { return }
         reviews[volume.str("path")] = nil
         moving = move
         screen = .transfer
@@ -375,6 +347,10 @@ final class Agent: ObservableObject {
             release()
             committing = false
             screen = .done
+            if prefs.sound { NSSound(named: "Glass")?.play() }
+            if prefs.showReceipt && !receipt.isEmpty {
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: receipt)])
+            }
             onShow()
         case "error": fail(row.str("message"))
         default: break
@@ -383,7 +359,7 @@ final class Agent: ObservableObject {
     func run(_ args: [String], _ data: J) {
         let id = UUID()
         serial = id
-        let p = Self.worker(args)
+        let p = Self.worker(args, prefs: prefs)
         let out = Pipe()
         let writer = Pipe()
         process = p

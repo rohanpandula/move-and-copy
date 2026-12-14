@@ -8,15 +8,18 @@ struct Panel: View {
         String(n) + " " + noun + (n == 1 ? "" : "s")
     }
     @State var held = false
+    @State var confirm = false
     func icon(_ symbol: String, _ hint: String, _ f: @escaping () -> Void) -> some View {
         Button(action: f) {
-            Image(systemName: symbol).font(.system(size: 15, weight: .medium)).foregroundStyle(muted).frame(
-                width: 29, height: 29
-            ).background(.black.opacity(0.055), in: Circle())
+            Image(systemName: symbol).font(.system(size: 15, weight: .medium)).foregroundStyle(muted)
+                .frame(
+                    width: 29, height: 29
+                ).background(.black.opacity(0.055), in: Circle())
         }.buttonStyle(.plain).help(hint).accessibilityLabel(hint)
     }
     func glyph(_ symbol: String, _ c: Color = blue) -> some View {
-        Image(systemName: symbol).font(.system(size: 15, weight: .medium)).foregroundStyle(c).frame(width: 20)
+        Image(systemName: symbol).font(.system(size: 15, weight: .medium)).foregroundStyle(c).frame(
+            width: 20)
     }
     func heading(_ t: String, _ r: String = "") -> some View {
         HStack {
@@ -25,12 +28,13 @@ struct Panel: View {
             Text(r).note()
         }
     }
-    var gear: some View { icon("gearshape", "Settings") { m.settings = true } }
+    var gear: some View { icon("gearshape", "Settings") { m.onSettings() } }
     var hero: some View {
         HStack(spacing: 13) {
             CardArt(size: 44)
             VStack(alignment: .leading, spacing: 2) {
-                Text(m.title).font(.system(size: 18, weight: .semibold)).lineLimit(1).truncationMode(.middle)
+                Text(m.title).font(.system(size: 18, weight: .semibold)).lineLimit(1).truncationMode(
+                    .middle)
                 if m.title.lowercased() != m.volume.str("name").lowercased() {
                     Text(m.volume.str("name")).note().lineLimit(1)
                 }
@@ -92,9 +96,11 @@ struct Panel: View {
             NSWorkspace.shared.open(u)
         }
     }
-    func paths(_ video: Bool, _ template: Bool = false) -> some View {
+    func paths(_ video: Bool) -> some View {
         let groups = video ? m.movies : m.pics
-        let paths = Set(groups.map { "sorted/" + $0.str("day") + "/" + $0.str("category") + "/" }).sorted()
+        let paths = Set(
+            groups.map { m.prefs.sorted + "/" + $0.str("day") + "/" + $0.str("category") + "/" }
+        ).sorted()
         return HStack(alignment: .top, spacing: 9) {
             glyph(video ? "video.fill" : "photo.fill", video ? .indigo : blue)
             VStack(alignment: .leading, spacing: 5) {
@@ -103,18 +109,17 @@ struct Panel: View {
                     Spacer()
                     Text(video ? "By recording date" : "Via sorter").note()
                 }
-                if !video { Text("FTPDropbox/incoming/").font(.system(size: 12, design: .monospaced)) }
-                if template {
-                    Text(
-                        video ? "FTPDropbox/sorted/YYYY-MM-DD/video/" : "↳ sorted/YYYY-MM-DD/{raw,jpg,heif}/"
-                    ).font(.system(size: 12, design: .monospaced))
-                } else {
-                    ForEach(paths.prefix(3), id: \.self) { p in
-                        Text((video ? "FTPDropbox/" : "↳ ") + p).font(.system(size: 12, design: .monospaced))
-                            .foregroundStyle(video ? ink : muted)
-                    }
-                    if paths.count > 3 { Text("+ \(paths.count-3) more folders in the file list").note() }
+                if !video {
+                    Text(m.prefs.libraryName + "/" + m.prefs.inbox + "/").font(
+                        .system(size: 12, design: .monospaced))
                 }
+                ForEach(paths.prefix(3), id: \.self) { p in
+                    Text((video ? m.prefs.libraryName + "/" : "↳ ") + p).font(
+                        .system(size: 12, design: .monospaced)
+                    )
+                    .foregroundStyle(video ? ink : muted)
+                }
+                if paths.count > 3 { Text("+ \(paths.count-3) more folders in the file list").note() }
             }
         }.padding(.vertical, 7)
     }
@@ -168,7 +173,10 @@ struct Panel: View {
                                 Text(g.files.first?.str("rel") ?? "").font(
                                     .system(size: 12, weight: .semibold)
                                 ).textSelection(.enabled)
-                                Text("→ sorted/" + g.str("day") + "/" + g.str("category") + "/").note()
+                                Text(
+                                    "→ " + m.prefs.sorted + "/" + g.str("day") + "/" + g.str("category") + "/"
+                                )
+                                .note()
                                 if g.str("kind") == "video" {
                                     ForEach(Array(g.files.enumerated()), id: \.offset) { i, f in
                                         Text(
@@ -189,14 +197,17 @@ struct Panel: View {
             hero
             if !m.groups.isEmpty {
                 Selection(value: $m.selected)
-                heading("Destinations on Unraid", amount(m.bytes) + " selected")
+                heading("Destinations on " + m.prefs.host, amount(m.bytes) + " selected")
+                Text(m.prefs.library).note().textSelection(.enabled)
                 if m.chosen.isEmpty { Text("No files in this selection.").note() } else { destinations }
             } else {
                 Text("No eligible photos or videos found.").note()
             }
             if let excluded = m.doc["held"] as? [String], !excluded.isEmpty {
-                Button(held ? "Hide skipped files" : "\(excluded.count) skipped for review") { held.toggle() }
-                    .buttonStyle(.plain).foregroundStyle(blue)
+                Button(held ? "Hide skipped files" : "\(excluded.count) skipped for review") {
+                    held.toggle()
+                }
+                .buttonStyle(.plain).foregroundStyle(blue)
                 if held {
                     ScrollView { Text(excluded.joined(separator: "\n")).note().textSelection(.enabled) }
                         .frame(height: 72)
@@ -205,12 +216,15 @@ struct Panel: View {
             if m.available {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("**Copy** keeps originals on this device.")
-                    if m.volume.flag("writable") {
+                    if !m.prefs.copyOnly && m.volume.flag("writable") {
                         Text(
                             "**Move** removes all selected originals after verification, including those already on Unraid."
                         )
                     } else {
-                        Text("Read-only device. Move is unavailable.")
+                        Text(
+                            m.prefs.copyOnly
+                                ? "Copy only is enabled in Settings."
+                                : "Move requires a writable device with a stable ID.")
                     }
                 }.note()
             }
@@ -219,8 +233,17 @@ struct Panel: View {
                 Button(m.groups.isEmpty ? "Done" : "Not Now") { m.reset() }.buttonStyle(ButtonLook())
                 if m.available {
                     Button("Copy") { m.begin(false) }.buttonStyle(ButtonLook())
-                    if m.volume.flag("writable") {
-                        Button("Move") { m.begin(true) }.buttonStyle(ButtonLook(primary: true))
+                    if !m.prefs.copyOnly && m.volume.flag("writable") {
+                        Button("Move") {
+                            if m.prefs.confirmMove { confirm = true } else { m.begin(true) }
+                        }.alert("Move selected files?", isPresented: $confirm) {
+                            Button("Cancel", role: .cancel) {}
+                            Button("Move", role: .destructive) { m.begin(true) }
+                        } message: {
+                            Text(
+                                "After verification, Move removes all selected originals from this device, including duplicates and matched camera files."
+                            )
+                        }.buttonStyle(ButtonLook(primary: true))
                     }
                 } else if !m.chosen.isEmpty && !m.doc.str("videoError").isEmpty {
                     Button("Retry video check") { m.retryVideos() }.buttonStyle(ButtonLook(primary: true))
@@ -228,57 +251,6 @@ struct Panel: View {
                     Button(mode == .photos ? "Show photos" : "Show videos") { m.selected = mode }
                         .buttonStyle(ButtonLook(primary: true))
                 }
-            }
-        }
-    }
-    var settings: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            HStack {
-                glyph("gearshape.fill")
-                Text("Move & Copy Settings").font(.system(size: 17, weight: .semibold))
-                Spacer()
-                icon("xmark", "Close settings") { m.dismissSettings(save: false) }
-            }
-            VStack(alignment: .leading, spacing: 7) {
-                heading("Server", "SSH key required")
-                TextField("SSH alias or user@host", text: $m.host)
-                TextField("Absolute FTPDropbox path", text: $m.library)
-                Text("Exclude drives by volume UUID (optional)").note()
-                TextField("Comma-separated UUIDs", text: $m.excluded)
-                Text("FTPDropbox is the server folder where FTP Camera Dropbox sorts your photos.").note()
-                Link("Set up FTP Camera Dropbox ↗", destination: URL(string: "https://github.com/rohanpandula/FTP-Camera-Dropbox#quickstart")!)
-                    .font(.system(size: 12, weight: .medium)).foregroundStyle(blue)
-                if !Agent.dependencies {
-                    Text("The media helper is unavailable. Reinstall Move & Copy.").note()
-                }
-                if !m.setupError.isEmpty {Text(m.setupError).foregroundStyle(.red).font(.caption)}
-            }.textFieldStyle(.roundedBorder)
-            heading("Default selection", "Ask on every connection")
-            Selection(value: $m.preferred)
-            heading("FTPDropbox on Unraid")
-            VStack(spacing: 2) {
-                paths(false, true)
-                Divider()
-                paths(true, true)
-            }.insetBox()
-            VStack(spacing: 0) {
-                ToggleRow(text: "Show speed graph", on: $m.graph)
-                Divider()
-                ToggleRow(text: "Show time remaining", on: $m.time)
-            }.insetBox()
-            heading("Always excluded")
-            HStack {
-                glyph("externaldrive.fill", muted)
-                Text("Internal drives")
-                Spacer()
-                glyph("network", muted)
-                Text("Network drives")
-            }.frame(height: 28).insetBox()
-            HStack {
-                glyph("checkmark.shield.fill", green)
-                Text("Verify every file with SHA-256 before removing originals.").note()
-                Spacer()
-                Button("Save") { m.dismissSettings(save: true) }.buttonStyle(ButtonLook(primary: true)).frame(width: 78)
             }
         }
     }
@@ -303,17 +275,18 @@ struct Panel: View {
             }
             if phase == "Copying" || phase == "Rechecking originals" {
                 HStack(alignment: .firstTextBaseline) {
-                    Text(speed > 0 ? String(format: "%.1f", speed / 1e6) : "—").font(
-                        .system(size: 26, weight: .semibold)
-                    ).monospacedDigit()
-                    Text("MB/s").foregroundStyle(muted)
+                    Text(speed > 0 ? String(format: "%.1f", speed / (m.prefs.binary ? 1_048_576 : 1e6)) : "—")
+                        .font(
+                            .system(size: 26, weight: .semibold)
+                        ).monospacedDigit()
+                    Text(m.prefs.binary ? "MiB/s" : "MB/s").foregroundStyle(muted)
                     Spacer()
-                    if m.time && eta > 0 {
+                    if m.prefs.eta && eta > 0 {
                         Text(String(format: "%d:%02d left in this step", eta / 60, eta % 60)).note()
                             .monospacedDigit()
                     }
                 }
-                if m.graph && phase == "Copying" && m.progress.count > 1 {
+                if m.prefs.graph && phase == "Copying" && m.progress.count > 1 {
                     let samples = m.progress
                     Canvas { ctx, size in
                         let peak = samples.max() ?? 1
@@ -344,7 +317,8 @@ struct Panel: View {
                 Text(row.str("file")).lineLimit(2).truncationMode(.middle).fontWeight(.medium)
             }
             if !row.str("path").isEmpty {
-                Text("FTPDropbox/" + row.str("path")).font(.system(size: 12, design: .monospaced))
+                Text(m.prefs.libraryName + "/" + row.str("path")).font(
+                    .system(size: 12, design: .monospaced))
             }
             if m.committing {
                 Text("All files verified. Keep the device connected until cleanup finishes.").note()
@@ -372,6 +346,7 @@ struct Panel: View {
                 Text(ok ? (m.moving ? "Move complete" : "Copy complete") : "Transfer stopped").font(
                     .system(size: 17, weight: .semibold))
                 Spacer()
+                gear
             }
             if ok {
                 Text(quantity(Int(r.num("count")), "file") + " verified on Unraid").fontWeight(.medium)
@@ -381,15 +356,20 @@ struct Panel: View {
                 ).note()
                 if let folders = r["folders"] as? [String] {
                     ScrollView {
-                        Text(folders.map { "FTPDropbox/" + $0 + "/" }.joined(separator: "\n")).font(
-                            .system(size: 12, design: .monospaced)
-                        ).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                        Text(folders.map { m.prefs.libraryName + "/" + $0 + "/" }.joined(separator: "\n"))
+                            .font(
+                                .system(size: 12, design: .monospaced)
+                            ).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
                     }.frame(height: min(130, CGFloat(folders.count) * 21)).insetBox()
                 }
                 if m.reviews[m.volume.str("path")] != nil && !m.groups.isEmpty {
                     let other = m.otherMedia
-                    let label = other == .photos ? "Review photos" : other == .videos ? "Review videos" : "Review files"
-                    Button { m.review(m.volume, choice: other) } label: {
+                    let label =
+                        other == .photos
+                        ? "Review photos" : other == .videos ? "Review videos" : "Review files"
+                    Button {
+                        m.review(m.volume, choice: other)
+                    } label: {
                         HStack {
                             Text(label).fontWeight(.medium)
                             Spacer()
@@ -414,15 +394,11 @@ struct Panel: View {
     }
     var body: some View {
         Group {
-            if m.settings {
-                settings
-            } else {
-                switch m.screen {
-                case .idle: idle
-                case .scan, .transfer: running
-                case .choose: choose
-                case .done, .error: finish
-                }
+            switch m.screen {
+            case .idle: idle
+            case .scan, .transfer: running
+            case .choose: choose
+            case .done, .error: finish
             }
         }.font(.system(size: 13)).foregroundStyle(ink).padding(19).frame(width: 426).background(
             Color(white: 0.973)

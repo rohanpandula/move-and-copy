@@ -10,6 +10,7 @@ src = here.parent / "src"
 app = here.parent / "Harness.app"
 shutil.copytree(here.parent / "Move & Copy.app", app, dirs_exist_ok=True)
 r = app / "Contents/Resources"
+shutil.copy2(src / "library.py", r)
 subprocess.run(
     [
         "/usr/bin/plutil",
@@ -35,21 +36,66 @@ swift = (
                 try! image.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:file+".png"))
             }
         }
+        let store = UserDefaults.standard
+        store.removePersistentDomain(forName: Bundle.main.bundleIdentifier!)
+        var fixture = Preferences()
+        fixture.host = "demo-nas"
+        fixture.scanAtLaunch = false
+        fixture.save()
+        model.settings = true
+        model.closeSettings(fixture)
+        let key = UUID().uuidString
+        let drive = ExternalDrive(id:"sample", name:"Test SSD",block:[key],related:[key])
+        var edited = fixture
+        drive.setIgnored(true, in: &edited)
+        precondition(edited.excluded.contains(key) && edited.driveNames[key] == "Test SSD")
+        drive.setIgnored(false, in: &edited)
+        precondition(edited == fixture)
+        edited.port = "99999"
+        precondition(edited.problem != nil)
+        edited = fixture
+        edited.inbox = "../"
+        precondition(edited.problem != nil)
+        edited.inbox = "Sorted"
+        precondition(edited.problem != nil)
         model.devices["fixture"]=[:]
         show()
         timer=Timer.scheduledTimer(withTimeInterval:0.45,repeats:true){[self] _ in
             switch step {
             case 0:
-                snap("idle"); model.settings=true;step=1
+                snap("idle"); openSettings(); step=1
             case 1:
-                snap("settings");model.settings=false
+                let view = settingsWindow!.contentView!
+                view.layoutSubtreeIfNeeded()
+                let image = view.bitmapImageRepForCachingDisplay(in:view.bounds)!
+                view.cacheDisplay(in:view.bounds,to:image)
+                try! image.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"settings.png"))
+                settingsWindow?.close()
+                precondition(!model.settings && model.prefs == fixture)
                 model.devices.removeAll()
                 let v=try! JSONSerialization.jsonObject(with:Data(contentsOf:Bundle.main.url(forResource:"fake",withExtension:"json")!)) as! J
                 model.devices[v.str("path")]=v
                 model.scan(v);step=2
             case 2:
                 if model.screen == .choose {
-                    snap("connect");model.selected = .videos;model.begin(false);step=3
+                    snap("connect")
+                    var change = fixture
+                    change.copyOnly = true
+                    change.media = .videos
+                    change.eta = false
+                    change.binary = true
+                    model.settings = true
+                    model.closeSettings(change)
+                    precondition(Preferences.load() == change && model.selected == .videos)
+                    model.begin(true)
+                    precondition(model.screen == .choose && model.reviews.count == 1)
+                    model.settings = true
+                    model.closeSettings(nil)
+                    precondition(model.prefs == change)
+                    model.settings = true
+                    model.closeSettings(fixture)
+                    model.selected = .videos
+                    model.begin(false);step=3
                 }
             case 3:
                 if model.screen == .done {
@@ -95,7 +141,7 @@ swift = (
         }
     }
 """
-    + swift[swift.index("    func position()") :]
+    + swift[swift.index("    func openSettings()") :]
 )
 (here / "Harness.swift").write_text(swift)
 subprocess.run(
@@ -106,6 +152,8 @@ subprocess.run(
         "Interface.swift",
         "Style.swift",
         "Model.swift",
+        "Settings.swift",
+        "Preferences.swift",
         "-o",
         str(app / "Contents/MacOS/MoveCopy"),
     ],
@@ -124,7 +172,7 @@ try:
         script[: script.index("if __name__")]
         + f"""
 def servercmd():return [{sys.executable!r},'-I','-B','-c', 'import os,runpy;os.chdir('+repr({str(t.remote)!r})+');runpy.run_path('+repr(str(HERE/'library.py'))+',run_name="__main__")']
-def volume(path):
+def volume(path, inspect=False):
     require(path=={t.v["path"]!r},'Not the disposable test volume')
     return {t.v!r}
 def logpath():return Path({str(t.base)!r})/uuid.uuid4().hex
