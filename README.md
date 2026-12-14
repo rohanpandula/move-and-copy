@@ -10,7 +10,7 @@ You’ll need SSH access to your server and a running [FTP Camera Dropbox](https
 
 [Setup](#setup) · [First transfer](#first-transfer) · [Settings](#settings) · [Verification](#how-verification-works) · [Troubleshooting](#troubleshooting) · [Build from source](#build-from-source)
 
-![Move & Copy copies a video and two camera files, verifies all three on Unraid, then returns to the photos without another scan.](docs/move-and-copy.gif)
+![Move & Copy demo with sample media. Test the server, preview folders, ignore an SSD and enable Copy only. Watch the transfer speed as a clip and its camera files copy to Unraid, then review photos without rescanning.](docs/move-and-copy.gif)
 
 ## What is FTPDropbox?
 
