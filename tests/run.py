@@ -1,0 +1,448 @@
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+import engine as e
+
+tmp = tempfile.TemporaryDirectory()
+root = Path(tmp.name)
+Movie = root / "sample.mp4"
+Photo = root / "sample.jpg"
+for path, options in [
+    (Movie, ["-t", "1", "-c:v", "libx264", "-metadata", "creation_time=2026-12-07T01:00:00Z"]),
+    (Photo, ["-frames:v", "1"]),
+]:
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=blue:size=96x96"]
+        + options
+        + [str(path)],
+        check=True,
+    )
+
+
+def quiet(**kw):
+    pass
+
+
+e.emit = quiet
+original_volume = e.volume
+original_servercmd = e.servercmd
+
+
+class Tests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir=root)
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.vol = self.base / "card"
+        self.vol.mkdir()
+        self.v = dict(
+            path=str(self.vol),
+            name="Test",
+            node="test",
+            uuid="fixture",
+            writable=True,
+            dev=self.vol.stat().st_dev,
+        )
+        self.remote = self.base / "dest"
+        self.vid = self.remote / "sorted/2026-12-06/video"
+        self.jpg = self.remote / "sorted/2026-12-06/jpg"
+        self.inc = self.remote / "incoming"
+        for path in [self.vid, self.jpg, self.inc]:
+            path.mkdir(parents=True)
+        self.photo = self.vol / "DCIM/photo.jpg"
+        self.clip = self.vol / "PRIVATE/M4ROOT/CLIP/C0144.MP4"
+        self.xml = self.clip.with_name("C0144M01.XML")
+        self.thumb = self.vol / "PRIVATE/M4ROOT/THMBNL/C0144T01.JPG"
+        for p in [self.photo, self.clip, self.thumb]:
+            p.parent.mkdir(parents=True)
+        self.photo.write_bytes(Photo.read_bytes())
+        self.clip.write_bytes(Movie.read_bytes())
+        self.xml.write_bytes(
+            b'<NonRealTimeMeta><CreationDate value="2026-12-06T17:00:00-08:00"/><Device modelName="TEST"/></NonRealTimeMeta>'
+        )
+        self.thumb.write_bytes(Photo.read_bytes())
+        self.other = self.vol / "notes.txt"
+        self.other.write_text("skip")
+        self.addCleanup(patch.stopall)
+        patch.object(e, "volume", lambda p: self.v.copy()).start()
+        patch.object(
+            e,
+            "servercmd",
+            lambda: [
+                sys.executable,
+                "-I",
+                "-B",
+                "-c",
+                "import os,runpy;os.chdir("
+                + repr(str(self.remote))
+                + ");runpy.run_path("
+                + repr(str(e.HERE / "library.py"))
+                + ',run_name="__main__")',
+            ],
+        ).start()
+
+    def runjob(self, d, mode="both", move=True, confirm=lambda: None, server=None):
+        with server or e.Server() as s:
+            return e.transfer(
+                d, mode, move, s, self.base / ("receipt" + str(time.time_ns())), confirm, timeout=0
+            )
+
+    def preexisting(self):
+        (self.jpg / "renamed.jpg").write_bytes(self.photo.read_bytes())
+
+    def sorter(self, damage=False):
+        outer = self
+
+        class Sort(e.Server):
+            def upload(self, v, f, p, tick):
+                h = super().upload(v, f, p, tick)
+                if p.startswith("incoming/"):
+                    dst = outer.jpg / "photo.jpg"
+                    (outer.remote / p).rename(dst)
+                    if damage:
+                        dst.write_bytes(b"changed")
+                return h
+
+        return Sort()
+
+    def test_full_copy_move(self):
+        d = e.scan(self.v)
+        self.assertEqual([g["kind"] for g in d["groups"]], ["video", "photo"])
+        self.assertEqual(d["groups"][0]["day"], "2026-12-06")
+        self.assertEqual(len(d["groups"][0]["files"]), 3)
+        self.assertEqual(self.runjob(d, move=False, server=self.sorter())["new"], 4)
+        for src in [self.photo, self.clip, self.xml, self.thumb]:
+            self.assertTrue(src.exists())
+        for src in [self.clip, self.xml, self.thumb]:
+            self.assertEqual(src.read_bytes(), (self.vid / src.name).read_bytes())
+        self.assertEqual(self.runjob(e.scan(self.v))["existing"], 4)
+        self.assertEqual([f for f in self.vol.rglob("*") if f.is_file()], [self.other])
+
+    def test_photo_only(self):
+        self.preexisting()
+        self.assertEqual(self.runjob(e.scan(self.v), "photo")["removed"], 1)
+        self.assertFalse(self.photo.exists())
+        self.assertTrue(self.thumb.exists() and self.clip.exists() and self.xml.exists())
+
+    def test_continue_after_video_copy_and_move(self):
+        self.preexisting()
+        doc = e.scan(self.v)
+        with patch.object(e, "metadata", side_effect=AssertionError("Unexpected rescan")):
+            copied = self.runjob(doc, "video", False)
+            self.assertEqual(copied["new"], 3)
+            continued = copied["doc"]
+            self.assertTrue(all(f["exists"] for f in continued["groups"][0]["files"]))
+            self.assertTrue(self.clip.exists() and self.xml.exists() and self.thumb.exists())
+            moved = self.runjob(continued, "video")
+            self.assertEqual((moved["existing"], moved["new"], moved["removed"]), (3, 0, 3))
+            remaining = moved["doc"]
+            self.assertEqual([g["kind"] for g in remaining["groups"]], ["photo"])
+            self.assertTrue(self.photo.exists())
+            self.assertEqual(self.runjob(remaining, "photo")["doc"]["groups"], [])
+
+    def test_continue_after_photo_move(self):
+        self.preexisting()
+        remaining = self.runjob(e.scan(self.v), "photo")["doc"]
+        self.assertEqual(self.runjob(remaining, "video")["removed"], 3)
+
+    def test_added_companion_blocks_reuse(self):
+        doc = self.runjob(e.scan(self.v), "video", False)["doc"]
+        self.clip.with_suffix(".xmp").write_text("new companion")
+        with self.assertRaisesRegex(e.Problem, "Media on this device changed"):
+            self.runjob(doc, "video")
+        self.assertTrue(self.clip.exists() and self.xml.exists() and self.thumb.exists())
+
+    def test_destination_changed_since_copy(self):
+        doc = self.runjob(e.scan(self.v), "video", False)["doc"]
+        (self.vid / self.clip.name).write_bytes(b"changed")
+        with self.assertRaisesRegex(e.Problem, "Video changed"):
+            self.runjob(doc, "video")
+        self.assertTrue(self.clip.exists() and self.xml.exists() and self.thumb.exists())
+
+    def test_retry_without_inventory(self):
+        with patch.object(e, "Server", side_effect=e.Problem("offline")):
+            doc = e.scan(self.v)
+        self.assertEqual(doc["videoError"], "offline")
+        with patch.object(e, "metadata", side_effect=AssertionError("Unexpected rescan")):
+            self.assertNotIn("videoError", e.check_videos(doc))
+            self.assertEqual(self.runjob(doc, "video", False)["new"], 3)
+
+    def test_backfill_old_date(self):
+        other = self.remote / "sorted/2026-12-07/video"
+        other.mkdir(parents=True)
+        shutil.copy2(self.clip, other / self.clip.name)
+        result = self.runjob(e.scan(self.v), "video")
+        self.assertEqual(result["new"], 2)
+        self.assertTrue(self.photo.exists())
+        self.assertEqual(len(list(other.iterdir())), 3)
+        self.assertEqual(len(list(self.vid.iterdir())), 0)
+
+    def test_changed_source(self):
+        d = e.scan(self.v)
+        self.xml.write_text("changed")
+        with self.assertRaises(e.Problem):
+            self.runjob(d)
+        self.assertTrue(self.clip.exists() and self.photo.exists())
+
+    def test_collision(self):
+        dst = self.vid / self.clip.name
+        dst.write_bytes(b"X" * self.clip.stat().st_size)
+        with self.assertRaises(e.Problem):
+            self.runjob(e.scan(self.v))
+        self.assertEqual(dst.read_bytes()[:1], b"X")
+        self.assertTrue(self.clip.exists())
+
+    def test_corrupt_sorter(self):
+        with self.assertRaises(e.Problem):
+            self.runjob(e.scan(self.v), server=self.sorter(True))
+        self.assertTrue(self.clip.exists() and self.photo.exists())
+
+    def test_stalled_sorter(self):
+        with self.assertRaises(e.Problem):
+            self.runjob(e.scan(self.v))
+        self.assertTrue(self.clip.exists() and self.photo.exists())
+
+    def test_swap_at_commit(self):
+        self.preexisting()
+
+        def swap():
+            (self.vid / self.clip.name).write_bytes(b"X")
+
+        with self.assertRaises(e.Problem):
+            self.runjob(e.scan(self.v), confirm=swap)
+        self.assertTrue(self.clip.exists() and self.photo.exists())
+
+    def test_unplug(self):
+        d = e.scan(self.v)
+        with patch.object(e, "volume", return_value=dict(self.v, uuid="Other")):
+            with self.assertRaises(e.Problem):
+                self.runjob(d)
+        self.assertTrue(self.clip.exists())
+
+    def test_cancel(self):
+        def reject():
+            raise e.Problem("cancel")
+
+        self.preexisting()
+        with self.assertRaises(e.Problem):
+            self.runjob(e.scan(self.v), confirm=reject)
+        self.assertTrue(self.clip.exists() and self.photo.exists())
+
+    def test_symlink(self):
+        (self.vol / "bad.jpg").symlink_to(self.photo)
+        self.assertEqual(len(e.scan(self.v)["groups"]), 2)
+        self.vid.rmdir()
+        self.vid.symlink_to(self.vol)
+        with self.assertRaises(e.Problem):
+            self.runjob(e.scan(self.v))
+        self.assertTrue(self.clip.exists())
+
+    def test_bad_xml(self):
+        self.xml.write_text("BAD")
+        d = e.scan(self.v)
+        self.assertEqual(len(d["held"]), 1)
+        self.assertEqual(len(d["groups"]), 1)
+
+    def test_remove_after_name_swap(self):
+        self.preexisting()
+
+        def swap():
+            self.clip.rename(self.vol / "saved")
+            self.clip.symlink_to(self.other)
+
+        with self.assertRaises(e.Problem):
+            self.runjob(e.scan(self.v), confirm=swap)
+        self.assertTrue(self.other.exists() and (self.vol / "saved").exists())
+
+    def test_raw_noclobber(self):
+        dest = self.vid / self.clip.name
+        dest.write_bytes(b"original")
+        f = e.inventory(self.v)["groups"][0]["files"][0]
+        with e.Server() as s:
+            with self.assertRaises(e.Problem):
+                s.upload(self.v, f, str(dest.relative_to(self.remote)), lambda n: None)
+        self.assertEqual(dest.read_bytes(), b"original")
+
+    def test_interruption(self):
+        with e.Server() as s:
+            self.assertEqual(s.call("store", "incoming/a.jpg", 999, 0), "ready")
+            s.process.stdin.write(b"incomplete")
+        self.assertFalse(list(self.inc.iterdir()))
+
+    def test_ssh_dropped(self):
+        self.preexisting()
+        s = e.Server()
+
+        def disconnect():
+            s.process.kill()
+            s.process.wait()
+
+        with self.assertRaises(Exception):
+            self.runjob(e.scan(self.v), server=s, confirm=disconnect)
+        self.assertTrue(self.clip.exists() and self.photo.exists())
+
+    def test_timezone(self):
+        self.assertEqual(
+            e.date_for(
+                {"QuickTime:CreateDate": "2026:12:07 01:00:00", "QuickTime:TimeZone": "-08:00"}, "video"
+            ),
+            "2026-12-06",
+        )
+
+    def test_invalid_sidecar(self):
+        self.xml.write_bytes(b"")
+        d = e.scan(self.v)
+        self.assertEqual([g["kind"] for g in d["groups"]], ["photo"])
+
+    def test_ambiguous(self):
+        self.clip.with_suffix(".WAV").write_bytes(b"keep")
+        d = e.scan(self.v)
+        self.assertEqual([g["kind"] for g in d["groups"]], ["photo"])
+
+    def test_readonly(self):
+        self.v["writable"] = False
+        with self.assertRaises(e.Problem):
+            self.runjob(e.scan(self.v), "video")
+        self.assertEqual(self.runjob(e.scan(self.v), "video", False)["new"], 3)
+        self.assertTrue(self.clip.exists())
+
+    def test_server_config(self):
+        with patch.object(e, "HOST", "camera-nas"), patch.object(e, "REMOTE", "/data/FTPDropbox"):
+            self.assertEqual(original_servercmd()[-2], "camera-nas")
+            with patch.object(e, "HOST", "-V"):
+                self.assertRaises(e.Problem, original_servercmd)
+            for folder in ["", "relative", "/data/../FTPDropbox", "/wrong"]:
+                with patch.object(e, "REMOTE", folder):
+                    self.assertRaises(e.Problem, original_servercmd)
+
+    def test_drive_id(self):
+        def fake(verb, node):
+            if verb == "list":
+                return {"AllDisksAndPartitions": [{"Partitions": [{"DiskUUID": "BLOCKED-DRIVE"}]}]}
+            return {
+                "Internal": False,
+                "BusProtocol": "USB",
+                "MountPoint": str(node),
+                "VolumeUUID": "unrelated",
+                "DeviceIdentifier": "disk100s1",
+                "VirtualOrPhysical": "Physical",
+                "ParentWholeDisk": "disk100",
+            }
+
+        with (
+            patch.object(e, "EXCLUDED", {"BLOCKED-DRIVE"}),
+            patch.object(e, "disk", side_effect=fake),
+            patch.object(e.os.path, "ismount", return_value=True),
+        ):
+            with self.assertRaisesRegex(e.Problem, "Excluded drive"):
+                original_volume("/Volumes/different-name")
+
+    def test_hardlink(self):
+        os.link(self.photo, self.vol / "second.jpg")
+        d = e.inventory(self.v)
+        self.assertEqual([g["kind"] for g in d["groups"]], ["video"])
+
+    def test_wrong_digest(self):
+        with e.Server() as s:
+            self.assertEqual(s.call("store", "incoming/wrong.jpg", 1, 1), "ready")
+            s.process.stdin.write(b"a" + b"0" * 64 + b"\n")
+            s.process.stdin.flush()
+            with self.assertRaises(e.Problem):
+                s.reply()
+        self.assertFalse(list(self.inc.iterdir()))
+
+    def test_metadata_collision(self):
+        self.preexisting()
+        old = self.vid / self.xml.name
+        old.write_bytes(b"preserve")
+        with self.assertRaises(e.Problem):
+            self.runjob(e.scan(self.v))
+        self.assertEqual(old.read_bytes(), b"preserve")
+        self.assertTrue(self.clip.exists() and self.photo.exists())
+
+    def test_replace_during_unlink(self):
+        self.preexisting()
+        original = os.rename
+
+        def swap(a, b, *args, **kwargs):
+            fd = kwargs.get("src_dir_fd")
+            original(a, "held.jpg", src_dir_fd=fd, dst_dir_fd=fd)
+            with os.fdopen(
+                os.open(a, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=fd), "wb"
+            ) as dest:
+                dest.write(b"replacement")
+            return original(a, b, *args, **kwargs)
+
+        d = e.scan(self.v)
+        with patch.object(os, "rename", side_effect=swap):
+            with self.assertRaisesRegex(e.Problem, "preserved on the device"):
+                self.runjob(d, "photo")
+        self.assertEqual(next(self.vol.glob("DCIM/MC-Recovery-*/*")).read_bytes(), b"replacement")
+        self.assertEqual((self.vol / "DCIM/held.jpg").read_bytes(), Photo.read_bytes())
+
+    def test_protected_clip(self):
+        import stat
+
+        os.chflags(self.clip, stat.UF_IMMUTABLE)
+        try:
+            d = e.scan(self.v)
+            with self.assertRaisesRegex(e.Problem, "Protected file"):
+                self.runjob(d, "video")
+            self.assertTrue(self.xml.exists() and self.thumb.exists() and self.clip.exists())
+            self.assertEqual(self.runjob(d, "video", move=False)["new"], 3)
+        finally:
+            os.chflags(self.clip, 0)
+
+    def test_unwritable_folder(self):
+        self.thumb.parent.chmod(0o555)
+        try:
+            with self.assertRaisesRegex(e.Problem, "Protected file"):
+                self.runjob(e.scan(self.v), "video")
+            self.assertTrue(self.thumb.exists() and self.xml.exists() and self.clip.exists())
+        finally:
+            self.thumb.parent.chmod(0o755)
+
+    def test_duplicate_photo_names(self):
+        other = self.vol / "extra" / self.photo.name
+        other.parent.mkdir()
+        shutil.copyfile(self.photo, other)
+        with self.assertRaisesRegex(e.Problem, "Another file"):
+            self.runjob(e.scan(self.v), "photo")
+        self.assertTrue(self.photo.exists() and other.exists())
+        self.assertFalse(list(self.inc.iterdir()))
+
+    def test_final_sync(self):
+        import stat
+
+        import library
+
+        self.preexisting()
+        recorded = []
+        real = os.fsync
+
+        def spy(fd):
+            recorded.append(os.fstat(fd).st_mode)
+            real(fd)
+
+        from contextlib import chdir
+
+        with (
+            chdir(self.remote),
+            patch.object(library.sys, "platform", "linux"),
+            patch.object(library.os, "fsync", side_effect=spy),
+        ):
+            library.check("sorted/2026-12-06/jpg/renamed.jpg")
+        self.assertTrue(any(stat.S_ISREG(m) for m in recorded))
+        self.assertTrue(any(stat.S_ISDIR(m) for m in recorded))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

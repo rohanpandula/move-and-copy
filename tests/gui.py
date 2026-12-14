@@ -1,0 +1,137 @@
+import shutil
+import subprocess
+from pathlib import Path
+
+from run import Tests
+
+here = Path(__file__).resolve().parent
+src = here.parent / "src"
+app = here.parent / "Harness.app"
+shutil.copytree(here.parent / "Move & Copy.app", app, dirs_exist_ok=True)
+r = app / "Contents/Resources"
+subprocess.run(
+    [
+        "/usr/bin/plutil",
+        "-replace",
+        "CFBundleIdentifier",
+        "-string",
+        "com.rohanpandula.MoveCopyHarness",
+        str(app / "Contents/Info.plist"),
+    ],
+    check=True,
+)
+swift = (src / "App.swift").read_text()
+swift = (
+    swift[: swift.index("        if model.configured && Agent.dependencies")]
+    + """
+        var step=0
+        func snap(_ file:String) {
+            self.position()
+            self.host.layoutSubtreeIfNeeded()
+            print(file,self.host.fittingSize,self.host.frame, self.panel.frame)
+            if let image=self.host.bitmapImageRepForCachingDisplay(in:self.host.bounds) {
+                self.host.cacheDisplay(in:self.host.bounds,to:image)
+                try! image.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:file+".png"))
+            }
+        }
+        model.devices["fixture"]=[:]
+        show()
+        timer=Timer.scheduledTimer(withTimeInterval:0.45,repeats:true){[self] _ in
+            switch step {
+            case 0:
+                snap("idle"); model.settings=true;step=1
+            case 1:
+                snap("settings");model.settings=false
+                model.devices.removeAll()
+                let v=try! JSONSerialization.jsonObject(with:Data(contentsOf:Bundle.main.url(forResource:"fake",withExtension:"json")!)) as! J
+                model.devices[v.str("path")]=v
+                model.scan(v);step=2
+            case 2:
+                if model.screen == .choose {
+                    snap("connect");model.selected = .videos;model.begin(false);step=3
+                }
+            case 3:
+                if model.screen == .done {
+                    snap("copied")
+                    precondition(model.result.num("removed")==0 && model.otherMedia == .photos)
+                    let v = model.volume
+                    model.reset()
+                    model.review(v)
+                    precondition(model.screen == .choose && model.selected == .photos)
+                    precondition(model.movies.first!.files.allSatisfy { $0.flag("exists") })
+                    model.selected = .videos
+                    step=4
+                }
+            case 4:
+                if model.screen == .choose {snap("already");model.begin(true);step=5}
+            case 5:
+                if model.screen == .done {
+                    snap("moved");print(model.result)
+                    precondition(model.result.num("removed")==3 && model.result.num("new")==0)
+                    model.review(model.volume, choice: model.otherMedia)
+                    precondition(model.screen == .choose && model.movies.isEmpty && model.pics.count==1 && model.selected == .photos)
+                    step=6
+                }
+            case 6:
+                snap("remaining")
+                let v = model.volume
+                model.reset()
+                model.review(v)
+                precondition(model.screen == .choose && model.selected == .photos)
+                model.begin(true);step=7
+            case 7:
+                if model.screen == .done {
+                    precondition(model.result.num("removed")==1 && model.groups.isEmpty)
+                    let path=model.volume.str("path")
+                    model.unmount(path)
+                    precondition(model.reviews[path] == nil)
+                    print("Copy, reopen, move videos, review photos, move photos and unmount passed")
+                    exit(0)
+                }
+            default: break
+            }
+            if model.screen == .error {print(model.detail);exit(1)}
+        }
+    }
+"""
+    + swift[swift.index("    func position()") :]
+)
+(here / "Harness.swift").write_text(swift)
+subprocess.run(
+    [
+        "swiftc",
+        "-parse-as-library",
+        str(here / "Harness.swift"),
+        "Interface.swift",
+        "Style.swift",
+        "Model.swift",
+        "-o",
+        str(app / "Contents/MacOS/MoveCopy"),
+    ],
+    cwd=src,
+    check=True,
+)
+t = Tests()
+t.setUp()
+t.preexisting()
+try:
+    import json
+
+    (r / "fake.json").write_text(json.dumps(t.v))
+    script = (src / "engine.py").read_text()
+    script = (
+        script[: script.index("if __name__")]
+        + f"""
+def servercmd():return [sys.executable,'-I','-B','-c', 'import os,runpy;os.chdir('+repr({str(t.remote)!r})+');runpy.run_path('+repr(str(HERE/'library.py'))+',run_name="__main__")']
+def volume(path):
+    require(path=={t.v["path"]!r},'Not the disposable test volume')
+    return {t.v!r}
+def logpath():return Path({str(t.base)!r})/uuid.uuid4().hex
+"""
+        + script[script.index("if __name__") :]
+    )
+    (r / "engine.py").write_text(script)
+    subprocess.run(["codesign", "--force", "--sign", "-", str(app)], check=True)
+    subprocess.run([str(app / "Contents/MacOS/MoveCopy")], cwd=here, check=True, timeout=20)
+finally:
+    t.doCleanups()

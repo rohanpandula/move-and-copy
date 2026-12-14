@@ -1,0 +1,10 @@
+.DS_Store
+*.app/
+build/
+dist/
+__pycache__/
+tests/*.png
+tests/Harness.swift
+*.p8
+*.p12
+.env*
