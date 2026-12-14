@@ -94,7 +94,7 @@ final class Agent: ObservableObject {
         DispatchQueue.global(qos: .utility).async { [prefs] in
             let success = Agent.request(["health"], prefs: prefs)?.flag("reachable") == true
             let msg =
-                success ? prefs.libraryName + " is reachable" : "Check SSH access and the library path"
+                success ? prefs.libraryName + " is reachable" : "Check Local Network access and SSH in Settings"
             DispatchQueue.main.async {
                 guard requested == self.generation else { return }
                 self.online = msg

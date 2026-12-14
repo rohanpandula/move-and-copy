@@ -47,10 +47,10 @@ def emit(**kw):
     print(json.dumps(kw, ensure_ascii=True), flush=True)
 
 
-def disk(verb, path):
+def disk(verb, *args):
     return plistlib.loads(
         subprocess.check_output(
-            ["/usr/sbin/diskutil", verb, "-plist", str(path)], stderr=subprocess.DEVNULL, timeout=90
+            ["/usr/sbin/diskutil", verb, "-plist", *map(str, args)], stderr=subprocess.DEVNULL, timeout=15
         )
     )
 
@@ -81,20 +81,20 @@ def volume(path, inspect=False):
     stores = [p["APFSPhysicalStore"] for p in d.get("APFSPhysicalStores", [])] or [
         d["DeviceIdentifier"]
     ]
+    # A whole-disk info query also checks low-level formatting support and
+    # can block waiting for raw device access. We only need the inventory.
+    inventory = disk("list", "external", "physical")["AllDisksAndPartitions"]
     for node in stores:
-        x = disk("info", node)
+        x = d if node == d["DeviceIdentifier"] else disk("info", node)
         block.update(ids(x))
         whole = x.get("ParentWholeDisk") or node
-        phys = disk("info", whole)
-        require(
-            phys.get("Internal") is False and phys.get("VirtualOrPhysical") == "Physical",
-            "Not external storage",
-        )
-        partitions = disk("list", whole).get("AllDisksAndPartitions", [])
-        require(partitions, "Cannot identify physical disk")
-        for part in partitions:
-            for item in [part] + part.get("Partitions", []):
-                related.update(ids(item))
+        physical = next((p for p in inventory if p["DeviceIdentifier"] == whole), None)
+        require(physical and x.get("Internal") is False, "Not external storage")
+        parts = [physical] + physical.get("Partitions", [])
+        require(any(item.get("DeviceIdentifier") == node for item in parts),
+                "Cannot identify physical disk")
+        for item in parts:
+            related.update(ids(item))
     related.update(block)
     require(inspect or not related & EXCLUDED, "Excluded drive")
     if inspect:
@@ -231,7 +231,7 @@ class Server:
             result = self.process.stdout.readline()
         finally:
             signal.alarm(0)
-        require(result, "Cannot reach FTPDropbox on the server. Check the network and SSH access.")
+        require(result, "Check Local Network access in System Settings → Privacy & Security, then verify SSH and the library path.")
         value = json.loads(result)
         if isinstance(value, dict) and "error" in value:
             raise Problem(value["error"])

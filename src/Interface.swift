@@ -79,6 +79,7 @@ struct Panel: View {
             Divider()
             HStack {
                 Button("Receipts") { revealReceipts() }
+                Button("Refresh drives") { m.discover() }
                 Button("Check server") { m.health() }
                 Spacer()
                 Button("Quit Move & Copy") { NSApp.terminate(nil) }

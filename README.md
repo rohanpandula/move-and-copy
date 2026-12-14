@@ -31,6 +31,8 @@ Python and ExifTool are included. You can install the app by dragging it to Appl
 3. Open **Drives** and turn on **Ignore** for each connected drive you want to skip.
 4. Choose **Save**. The app checks connected media and asks before copying or moving anything.
 
+Allow **Local Network** for Move & Copy to reach your server and **Removable Volumes** to read your card when macOS asks. If either was declined, review **System Settings → Privacy & Security → Local Network** or **Files and Folders**. Then try **Check server** or **Refresh drives** in the menu bar panel.
+
 ### On your server
 
 If your library and SSH access already work, keep your existing setup.

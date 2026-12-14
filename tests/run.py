@@ -374,9 +374,12 @@ class Tests(unittest.TestCase):
             self.assertTrue(extra.exists())
 
     def test_drive_id(self):
-        def fake(verb, node):
+        def fake(verb, node, *args):
             if verb == "list":
-                return {"AllDisksAndPartitions": [{"Partitions": [{"DiskUUID": "BLOCKED-DRIVE"}]}]}
+                self.assertEqual((node, *args), ("external", "physical"))
+                return {"AllDisksAndPartitions": [{"DeviceIdentifier": "disk100", "Partitions": [
+                    {"DeviceIdentifier": "disk100s1", "DiskUUID": "BLOCKED-DRIVE"}]}]}
+            self.assertNotEqual(node, "disk100")
             return {
                 "Internal": False,
                 "BusProtocol": "USB",
@@ -396,6 +399,17 @@ class Tests(unittest.TestCase):
                 original_volume("/Volumes/different-name")
             info = original_volume("/Volumes/different-name", inspect=True)
             self.assertIn("BLOCKED-DRIVE", info["related"])
+
+    def test_missing_external_device(self):
+        def fake(verb, *args):
+            if verb == "list":
+                return {"AllDisksAndPartitions": []}
+            return {"Internal": False, "BusProtocol": "USB", "MountPoint": str(args[0]),
+                    "DeviceIdentifier": "disk10s1", "ParentWholeDisk": "disk10"}
+        with patch.object(e, "disk", side_effect=fake), patch.object(e.os.path, "ismount", return_value=True):
+            for inspect in (True, False):
+                with self.assertRaisesRegex(e.Problem, "Not external storage"):
+                    original_volume("/Volumes/test", inspect=inspect)
 
     def test_hardlink(self):
         os.link(self.photo, self.vol / "second.jpg")
