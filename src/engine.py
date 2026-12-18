@@ -102,8 +102,14 @@ def volume(path, inspect=False):
         return dict(name=d.get("VolumeName") or root.name, path=path,
                     related=sorted(related - {""}), block=sorted(block - {""}))
     identity = d.get("VolumeUUID") or d.get("DiskUUID", "")
+    # Never eject a whole multi-volume disk, an SSD or a disk image.
+    card = (bool(identity) and len(stores) == 1 and not d.get("APFSPhysicalStores")
+            and (d.get("RemovableMedia") or d.get("Removable")) and not d.get("SolidState")
+            and len(physical.get("Partitions", [])) <= 1
+            and (root / "DCIM").is_dir() and not (root / "DCIM").is_symlink())
     return dict(
         path=path,
+        card=bool(card),
         uuid=identity,
         node=d["DeviceIdentifier"],
         dev=root.stat().st_dev,
@@ -660,8 +666,56 @@ def check_videos(doc):
     return doc
 
 
+def check_photos(doc):
+    photos = [g["files"][0] for g in doc["groups"] if g["kind"] == "photo"]
+    if not photos:
+        return doc
+    # This is a preview only. makeplan repeats the lookup under the transfer lock.
+    doc.pop("photoError", None)
+    try:
+        with Server() as server:
+            index = server.call("index", [f["sig"][2] for f in photos])
+            for i, f in enumerate(photos):
+                emit(event="progress", phase=f"Checking photos on {server_name()}",
+                     file=display(f), fraction=i / len(photos))
+                path = found(server, index, doc["vol"], f, "photo")
+                f["exists"] = bool(path)
+                if path:
+                    f["dest"] = path
+                else:
+                    f.pop("dest", None)
+    except Exception as exc:
+        doc["photoError"] = str(exc) or "Photo matches unavailable."
+        for f in photos:
+            f.pop("exists", None)
+            f.pop("dest", None)
+    return doc
+
+
 def scan(vol):
-    return check_videos(inventory(vol))
+    return check_photos(check_videos(inventory(vol)))
+
+
+# Pause at a file boundary, never while the server has a partial file.
+paused = False
+
+
+def set_pause(signum, frame):
+    global paused
+    paused = signum == signal.SIGUSR1
+
+
+def wait_for_resume(meter):
+    if not paused:
+        return
+    start = time.monotonic()
+    emit(event="progress", phase="Paused", fraction=meter.done / max(1, meter.total),
+         bytes=meter.done, total=meter.total)
+    while paused:
+        time.sleep(0.15)
+    delay = time.monotonic() - start
+    meter.start += delay
+    meter.last += delay
 
 
 class Meter:
@@ -743,6 +797,7 @@ def makeplan(doc, groups, s):
             if p:
                 f.update(exists=True, dest=p)
                 continue
+            require(not f.get("exists"), "A verified photo is no longer on the server. Scan again.")
             name = leaf(display(f))
             dest = INBOX + "/" + name
             if dest.casefold() in pending or s.call("exists", dest):
@@ -875,11 +930,17 @@ def transfer(doc, mode, move, s, receipt, authorize, timeout=480):
     require(
         len(copies) == len({f["dest"].casefold() for f in copies}), "Two new files share a destination"
     )
+    prepare = os.getenv("MC_PREPARE", "")
+    skip_dir = Path.home() / "Library/Application Support/Move & Copy/Lightroom/skip"
+    if prepare == "0":
+        skip_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     meter = Meter(sum(f["sig"][2] for f in copies), "Copying")
     with open(receipt, "x", encoding="utf8") as log:
         record(
             log,
             device=v["name"],
+            model=doc.get("model", ""),
+            library=REMOTE, sorted=SORTED, clips=CLIPS, prepare=prepare,
             server=server_name(),
             operation="Move" if move else "Copy",
             selection=mode,
@@ -890,13 +951,17 @@ def transfer(doc, mode, move, s, receipt, authorize, timeout=480):
             meter.path = f["dest"].rsplit("/", 1)[0] + "/"
             meter.report(force=True)
             f["hash"] = s.upload(v, f, f["dest"], meter.report)
+            if prepare == "0" and f["dest"].startswith(INBOX + "/"):
+                # Match only complete uploads by size and content, even after renames.
+                (skip_dir / (str(f["sig"][2]) + "-" + f["hash"])).touch(mode=0o600)
             record(log, uploaded=f["dest"], sha256=f["hash"])
+            wait_for_resume(meter)
         sorted_photos(files, s, timeout)
         checked = []
         for i, f in enumerate(files):
             emit(
                 event="progress",
-                phase=f"Verifying on {server_name()}",
+                phase=f"Verifying on {server_name()}", verified=i, count=len(files),
                 file=display(f),
                 path=f["dest"].rsplit("/", 1)[0] + "/",
                 fraction=i / len(files),
@@ -955,6 +1020,24 @@ def transfer(doc, mode, move, s, receipt, authorize, timeout=480):
                     removed=removed,
                 )
         record(log, complete=True, removed=removed)
+    if prepare == "1":
+        requests = {}
+        for g in groups:
+            if g["kind"] == "photo":
+                f = g["files"][0]
+                relative = f["dest"].split("/", 1)[1]
+                token = hashlib.sha256((relative + f["hash"]).encode()).hexdigest()
+                requests[relative] = token
+        if requests:
+            try:
+                directory = Path.home() / "Library/Application Support/Move & Copy/Lightroom/requests"
+                directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+                temp = directory / (Path(receipt).stem + ".tmp")
+                temp.write_text(json.dumps(requests))
+                temp.replace(temp.with_suffix(".json"))
+            except OSError:
+                # The transfer has already completed. Preserve its successful receipt.
+                pass
     # Return the next review only after a successful receipt. Failed or interrupted
     # transfers cannot reuse a plan that might now be only partly accurate.
     if move:
@@ -972,6 +1055,8 @@ def transfer(doc, mode, move, s, receipt, authorize, timeout=480):
         count=len(files),
         new=len(copies),
         existing=len(files) - len(copies),
+        photos=sorted({g["files"][0]["dest"] for g in groups if g["kind"] == "photo"}),
+        videos=sum(g["kind"] == "video" for g in groups),
         folders=sorted(set(str(Path(f["dest"]).parent) for f in files)),
         receipt=str(receipt),
     )
@@ -1008,6 +1093,14 @@ def main():
             emit(event="health", reachable=s.call("ping"))
         return
     obj = json.loads(sys.stdin.readline())
+    if cmd == "eject":
+        checkpoint(obj)
+        require(obj.get("card") and re.fullmatch(r"disk[0-9]+(?:s[0-9]+)?",obj["node"]),
+                "Use Finder to eject this drive.")
+        subprocess.run(["/usr/sbin/diskutil", "eject", obj["node"]], check=True,
+                       stdout=subprocess.DEVNULL, timeout=30)
+        emit(event="ejected")
+        return
     if cmd == "scan":
         checkpoint(obj)
         emit(event="scan", doc=scan(obj))
@@ -1015,12 +1108,14 @@ def main():
     if cmd == "check-videos":
         checkpoint(obj["vol"])
         check_entries(obj)
-        emit(event="scan", doc=check_videos(obj))
+        emit(event="scan", doc=check_photos(check_videos(obj)))
         return
     require(cmd in ("move", "copy"), "Unknown action")
     minutes = int(os.getenv("MC_SORT_MINUTES", "8"))
     require(1 <= minutes <= 120, "Invalid sorter wait time")
     require(cmd != "move" or os.getenv("MC_COPY_ONLY") != "1", "Move is disabled in Settings.")
+    signal.signal(signal.SIGUSR1, set_pause)
+    signal.signal(signal.SIGUSR2, set_pause)
     receipt = logpath()
     emit(event="receipt", receipt=str(receipt))
     with Server() as s:

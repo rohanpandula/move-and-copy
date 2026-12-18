@@ -3,6 +3,8 @@ import ServiceManagement
 import SwiftUI
 
 enum SettingsPage: String, CaseIterable {
+    case history = "Recent Imports"
+    case health = "Library Health"
     case general = "General"
     case server = "Server"
     case folders = "Folders"
@@ -11,6 +13,8 @@ enum SettingsPage: String, CaseIterable {
     case lightroom = "Lightroom"
     var symbol: String {
         switch self {
+        case .health: "waveform.path.ecg"
+        case .history: "clock"
         case .general: "gearshape"
         case .server: "server.rack"
         case .folders: "folder"
@@ -58,6 +62,8 @@ struct SettingsView: View {
     @State var draft: Preferences
     @State var page: SettingsPage
     let finish: (Preferences?) -> Void
+    @State private var presets = PresetOptions.load()
+    @State private var originalPresets = PresetOptions.load()
     @State private var error = ""
     @State private var testing = false
     @State private var testResult = ""
@@ -99,7 +105,8 @@ struct SettingsView: View {
                         Label {
                             Text(p.rawValue)
                         } icon: {
-                            Image(systemName: p.symbol).foregroundStyle(page == p ? Color.primary : Color.accentColor)
+                            Image(systemName: p.symbol).foregroundStyle(
+                                page == p ? Color.primary : Color.accentColor)
                         }.tag(p)
                     }.listStyle(.sidebar)
                 }.frame(width: 187)
@@ -108,6 +115,8 @@ struct SettingsView: View {
                     Text(page.rawValue).font(.title2.bold()).padding(.horizontal, 22).padding(.top, 20)
                     Form {
                         switch page {
+                        case .history, .health:
+                            LibraryPane(prefs: Preferences.load(), history: page == .history)
                         case .general: general
                         case .server: server
                         case .folders: folders
@@ -155,6 +164,12 @@ struct SettingsView: View {
                 return
             }
         }
+        if presets != originalPresets && LibraryLink.matches(next) {
+            do { try presets.save() } catch {
+                self.error = "Couldn’t save the Lightroom options. " + error.localizedDescription
+                return
+            }
+        }
         finish(next)
     }
 
@@ -185,6 +200,10 @@ struct SettingsView: View {
             )
         }
         Section("After a successful transfer") {
+            Toggle("Eject camera cards after a full import", isOn: $draft.ejectCamera)
+            Text(
+                "Only for single-volume camera media with no skipped files. Partial imports stay mounted."
+            ).font(.caption).foregroundStyle(.secondary)
             Toggle("Play a sound", isOn: $draft.sound)
             Toggle("Show receipt in Finder", isOn: $draft.showReceipt)
         }
@@ -252,7 +271,8 @@ struct SettingsView: View {
                 testResult =
                     passed
                     ? "Connected to \(p.serverName). Both folders are accessible."
-                    : (result?["message"] as? String ?? "Check SSH access to \(p.serverName) and the library path.")
+                    : (result?["message"] as? String
+                        ?? "Check SSH access to \(p.serverName) and the library path.")
             }
         }
     }
@@ -395,6 +415,39 @@ struct SettingsView: View {
     }
 
     @ViewBuilder private var lightroom: some View {
+        if LibraryLink.matches(draft.normalized) {
+            Section {
+                Toggle("Prepare new photos in Lightroom Classic", isOn: $draft.prepare)
+                Picker("Preview size", selection: $presets.width) {
+                    Text("1,440 px").tag(1440)
+                    Text("2,560 px").tag(2560)
+                    Text("3,840 px").tag(3840)
+                }
+                Toggle("Notify me when photos are ready", isOn: $draft.notifyReady)
+            } header: {
+                Text("After import")
+            } footer: {
+                Text(
+                    "Lightroom requests JPEG previews at this size. Turn preparation off to skip new photos copied by this app. Wireless imports keep their own settings."
+                )
+            }
+            Section {
+                ForEach(presets.cameras.keys.sorted(), id: \.self) { key in
+                    LabeledContent(presets.cameras[key] ?? key) {
+                        CameraPresetPicker(
+                            names: presets.names,
+                            choice: Binding(
+                                get: { presets.choices[key] ?? "" }, set: { presets.choices[key] = $0 }))
+                    }
+                }
+            } header: {
+                Text("Camera presets")
+            } footer: {
+                Text(
+                    "For new RAW files without saved edits. Open Lightroom Classic to refresh the list of installed presets."
+                )
+            }
+        }
         Section("FTPDropbox plug-in") {
             let file = Self.support.appendingPathComponent("Move & Copy/Lightroom/mode")
             let mode = (try? String(contentsOf: file, encoding: .utf8))?.trimmingCharacters(
@@ -406,7 +459,7 @@ struct SettingsView: View {
                     "auto": "Including background launches",
                 ][mode ?? ""] ?? "Check Lightroom")
             Text(
-                "To change automatic imports, background previews or camera presets, open Lightroom Classic and choose Library → Plug-in Extras → FTPDropbox Settings."
+                "To pause all imports or change background launches, open Lightroom Classic and choose Library → Plug-in Extras → FTPDropbox Settings."
             )
             if let url = NSWorkspace.shared.urlForApplication(
                 withBundleIdentifier: "com.adobe.LightroomClassicCC7")

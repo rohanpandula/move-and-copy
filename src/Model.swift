@@ -1,5 +1,7 @@
+import AVFoundation
 import AppKit
 import SwiftUI
+import UserNotifications
 
 typealias J = [String: Any]
 extension Dictionary where Key == String, Value == Any {
@@ -20,9 +22,15 @@ final class Agent: ObservableObject {
     var configured: Bool { prefs.problem == nil }
     var connectionStatus: String {
         if !online.isEmpty { return online }
-        return configured ? "\(prefs.libraryName) on \(prefs.serverName)" : "Set up your server in Settings"
+        return configured
+            ? "\(prefs.libraryName) on \(prefs.serverName)" : "Set up your server in Settings"
     }
     var onSettings: () -> Void = {}
+    var settingsPage: SettingsPage?
+    func open(_ page: SettingsPage) {
+        settingsPage = page
+        onSettings()
+    }
     static var workerURL: URL {
         Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/MediaWorker")
     }
@@ -48,6 +56,7 @@ final class Agent: ObservableObject {
             let old = prefs
             next.save()
             prefs = next
+            if old.prepare != next.prepare { prepare = next.prepare }
             if old.route != next.route || old.cameraOnly != next.cameraOnly
                 || old.excluded != next.excluded
             {
@@ -115,6 +124,121 @@ final class Agent: ObservableObject {
     @Published var receipt = ""
     @Published var progress = [Double]()
     @Published var result: J = [:]
+    @Published var pauseRequested = false
+    func togglePause() {
+        guard let p = process, p.isRunning, screen == .transfer,
+            ["Copying", "Paused"].contains(status.str("phase"))
+        else { return }
+        if kill(p.processIdentifier, pauseRequested ? SIGUSR2 : SIGUSR1) == 0 {
+            pauseRequested.toggle()
+        }
+    }
+    @Published var prepare = true
+    @Published var ejecting = false
+    @Published var ejected = false
+    @Published var ejectError = ""
+    @Published var preview: J = [:]
+    @Published var backup: J = [:]
+    @Published var thumbnails: [NSImage?] = []
+    var linked: Bool { LibraryLink.matches(prefs) }
+    var preparing: Bool {
+        linked && prepare && selected.photosOn && !pics.isEmpty && LibraryLink.active
+    }
+    var awaiting = false
+    var shouldEject = false
+    var ready: Bool { preview.num("total") > 0 && preview.num("ready") == preview.num("total") }
+    var canEject: Bool {
+        volume.flag("card") && devices[volume.str("path")] != nil && !sourceDisconnected && !ejected
+            && !ejecting
+    }
+    var wholeCard: Bool { chosen.count == groups.count && (doc["held"] as? [String] ?? []).isEmpty }
+    var copyCount: Int { chosen.filter { $0.files.contains { !$0.flag("exists") } }.count }
+    var newBytes: Double {
+        chosen.flatMap { $0.files }.filter { !$0.flag("exists") }.reduce(0) {
+            $0 + (($1["sig"] as? [NSNumber])?[2].doubleValue ?? 0)
+        }
+    }
+    var thumbnailGeneration = UUID()
+    func loadFilm() {
+        let id = UUID()
+        thumbnailGeneration = id
+        thumbnails = []
+        let root = URL(fileURLWithPath: volume.str("path"))
+        let paths = groups.prefix(5).map {
+            ($0.files.first?.str("rel") ?? "", $0.str("kind") == "video")
+        }
+        DispatchQueue.global(qos: .utility).async {
+            let images = paths.map { item -> NSImage? in
+                let (rel, video) = item
+                let url = root.appendingPathComponent(rel)
+                guard url.resolvingSymlinksInPath() == url else { return nil }
+                if video {
+                    let gen = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+                    gen.appliesPreferredTrackTransform = true
+                    gen.maximumSize = CGSize(width: 220, height: 220)
+                    if let image = try? gen.copyCGImage(at: .zero, actualTime: nil) {
+                        return NSImage(cgImage: image, size: .zero)
+                    }
+                    return nil
+                }
+                guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                    let image = CGImageSourceCreateThumbnailAtIndex(
+                        source, 0,
+                        [
+                            kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+                            kCGImageSourceThumbnailMaxPixelSize: 220,
+                            kCGImageSourceCreateThumbnailWithTransform: true,
+                        ] as CFDictionary)
+                else { return nil }
+                return NSImage(cgImage: image, size: .zero)
+            }
+            DispatchQueue.main.async { if self.thumbnailGeneration == id { self.thumbnails = images } }
+        }
+    }
+    func eject() {
+        guard screen == .done && canEject else { return }
+        ejecting = true
+        ejectError = ""
+        run(["eject"], volume)
+    }
+    func endEject(_ ok: Bool) {
+        release()
+        ejecting = false
+        ejected = ok
+        if !ok { ejectError = "Couldn’t confirm ejection. Eject in Finder before disconnecting." }
+    }
+    func followUp() {
+        guard linked, !receipt.isEmpty else { return }
+        let name = (receipt as NSString).lastPathComponent
+        let job = receipt
+        DispatchQueue.global(qos: .utility).async {
+            let info = LibraryLink.call("backup", name)
+            DispatchQueue.main.async {
+                if self.receipt == job { self.backup = info }
+            }
+        }
+        if awaiting { monitor(job, title, Date().addingTimeInterval(21600), prefs.notifyReady) }
+    }
+    func monitor(_ job: String, _ camera: String, _ until: Date, _ notify: Bool) {
+        DispatchQueue.global(qos: .utility).async {
+            let info = LibraryLink.call("status", (job as NSString).lastPathComponent)
+            DispatchQueue.main.async {
+                let current = self.receipt == job
+                if current { self.preview = info }
+                if info.num("total") > 0 && info.num("total") == info.num("ready") {
+                    if notify { LibraryLink.notify(camera) }
+                } else if info.num("blocked") > 0 {
+                    return
+                } else if Date() < until && (current || notify) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + (current ? 10 : 60)) {
+                        self.monitor(job, camera, until, notify)
+                    }
+                } else if current {
+                    self.preview = ["error": "Timed out"]
+                }
+            }
+        }
+    }
     @Published var detail = ""
     @Published var volume: J = [:]
     @Published var doc: J = [:]
@@ -136,15 +260,17 @@ final class Agent: ObservableObject {
     var pics: [J] { groups.filter { $0.str("kind") == "photo" } }
     var movies: [J] { groups.filter { $0.str("kind") == "video" } }
     var chosen: [J] { groups.filter { selected == .both || $0.str("kind") == selected.key } }
-    var bytes: Double {
-        chosen.flatMap { $0.files }.reduce(0) { $0 + (($1["sig"] as? [NSNumber])?[2].doubleValue ?? 0) }
+    var allBytes: Double {
+        groups.flatMap { $0.files }.reduce(0) { $0 + (($1["sig"] as? [NSNumber])?[2].doubleValue ?? 0) }
     }
-    var busy: Bool { screen == .scan || screen == .transfer }
+    var busy: Bool { screen == .scan || screen == .transfer || ejecting }
     var available: Bool {
-        !chosen.isEmpty && !(selected.videosOn && !movies.isEmpty && !doc.str("videoError").isEmpty)
+        !chosen.isEmpty && !(selected.photosOn && !pics.isEmpty && !doc.str("photoError").isEmpty)
+            && !(selected.videosOn && !movies.isEmpty && !doc.str("videoError").isEmpty)
     }
     var title: String {
         let model = doc.str("model")
+        if model == "NIKON Z f" { return "Nikon Zf" }
         if model == "ILCE-7RM6" { return "Sony α7R VI" }
         return model.isEmpty ? volume.str("name") : model
     }
@@ -152,6 +278,7 @@ final class Agent: ObservableObject {
         let p = Process()
         p.executableURL = workerURL
         p.environment = ProcessInfo.processInfo.environment.merging(prefs.environment) { _, new in new }
+        p.environment?["MC_PREPARE"] = nil
         p.arguments = args
         p.standardError = FileHandle.standardError
         return p
@@ -218,7 +345,7 @@ final class Agent: ObservableObject {
         process = nil
     }
     func reset() {
-        guard !committing else { return }
+        guard !committing && !ejecting else { return }
         cancel()
         screen = .idle
         doc = [:]
@@ -227,6 +354,8 @@ final class Agent: ObservableObject {
         detail = ""
         receipt = ""
         status = [:]
+        thumbnailGeneration = UUID()
+        thumbnails = []
         if !pending.isEmpty {
             let v = pending.removeFirst()
             scan(v)
@@ -242,7 +371,9 @@ final class Agent: ObservableObject {
         doc = [:]
         volume = v
         sourceDisconnected = false
+        ejected = false
         receipt = ""
+        prepare = prefs.prepare
         selected = prefs.media
         screen = .scan
         pending.removeAll { $0.str("path") == v.str("path") }
@@ -268,7 +399,10 @@ final class Agent: ObservableObject {
         }
         volume = device
         sourceDisconnected = false
+        ejected = false
+        prepare = prefs.prepare
         doc = saved
+        loadFilm()
         selectAvailable(choice ?? lastSelection[path] ?? prefs.media)
         receipt = ""
         detail = ""
@@ -277,10 +411,12 @@ final class Agent: ObservableObject {
         NSLog("Reopened review with %d photos and %d videos", pics.count, movies.count)
         onShow()
     }
-    func retryVideos() {
-        guard screen == .choose, !doc.str("videoError").isEmpty else { return }
+    func retryChecks() {
+        guard screen == .choose, !doc.str("videoError").isEmpty || !doc.str("photoError").isEmpty else {
+            return
+        }
         screen = .scan
-        status = ["phase": "Checking videos on \(prefs.serverName)"]
+        status = ["phase": "Checking matches on \(prefs.serverName)"]
         run(["check-videos"], doc)
     }
     var otherMedia: Mode? {
@@ -295,14 +431,29 @@ final class Agent: ObservableObject {
         else { return }
         reviews[volume.str("path")] = nil
         moving = move
+        awaiting = preparing
+        shouldEject = prefs.ejectCamera && wholeCard && canEject
+        ejected = false
+        ejectError = ""
+        preview = [:]
+        backup = [:]
+        result = [:]
+        if awaiting && prefs.notifyReady && Bundle.main.bundleIdentifier == "com.rohanpandula.MoveCopy" {
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { _, _ in }
+        }
         screen = .transfer
         status = ["phase": "Checking \(prefs.serverName)"]
         progress = []
+        pauseRequested = false
         receipt = ""
         detail = ""
         run([move ? "move" : "copy", selected.key], doc)
     }
     func fail(_ msg: String) {
+        if ejecting {
+            endEject(false)
+            return
+        }
         let partial = committing
         release()
         committing = false
@@ -316,7 +467,13 @@ final class Agent: ObservableObject {
     }
     func receive(_ row: J) {
         switch row.str("event") {
+        case "ejected": endEject(true)
         case "progress":
+            if row.str("phase") == "Paused" {
+                pauseRequested = true
+            } else if row.str("phase") != "Copying" {
+                pauseRequested = false
+            }
             if row.str("phase") == "Copying", row.num("speed") > 0 {
                 progress = Array((progress + [row.num("speed")]).suffix(65))
             }
@@ -325,6 +482,7 @@ final class Agent: ObservableObject {
         case "scan":
             doc = row["doc"] as? J ?? [:]
             selectAvailable(selected)
+            loadFilm()
             reviews[volume.str("path")] = doc
             lastSelection[volume.str("path")] = selected
             NSLog("Review ready with %d photos and %d videos", pics.count, movies.count)
@@ -353,6 +511,8 @@ final class Agent: ObservableObject {
             release()
             committing = false
             screen = .done
+            followUp()
+            if shouldEject { eject() }
             if prefs.sound { NSSound(named: "Glass")?.play() }
             if prefs.showReceipt && !receipt.isEmpty {
                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: receipt)])
@@ -366,6 +526,11 @@ final class Agent: ObservableObject {
         let id = UUID()
         serial = id
         let p = Self.worker(args, prefs: prefs)
+        if ["move", "copy"].contains(args.first ?? ""), linked, selected.photosOn, !pics.isEmpty,
+            LibraryLink.active
+        {
+            p.environment?["MC_PREPARE"] = prepare ? "1" : "0"
+        }
         let out = Pipe()
         let writer = Pipe()
         process = p

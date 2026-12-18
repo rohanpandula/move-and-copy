@@ -118,7 +118,9 @@ final class FloatingPanel: NSPanel {
         }
         panel.orderOut(nil)
         model.settings = true
-        let view = SettingsView(draft: model.prefs, page: model.configured ? .general : .server) {
+        let page = model.settingsPage ?? (model.configured ? .general : .server)
+        model.settingsPage = nil
+        let view = SettingsView(draft: model.prefs, page: page) {
             [weak self] next in
             self?.saved = next
             self?.settingsWindow?.close()
@@ -126,7 +128,8 @@ final class FloatingPanel: NSPanel {
         let window = NSWindow(contentViewController: NSHostingController(rootView: view))
         window.title = "Move & Copy Settings"
         window.styleMask = [.titled, .closable, .resizable, .miniaturizable]
-        window.setContentSize(NSSize(width: 740, height: min(615, (NSScreen.main?.visibleFrame.height ?? 700) - 65)))
+        window.setContentSize(
+            NSSize(width: 740, height: min(615, (NSScreen.main?.visibleFrame.height ?? 700) - 65)))
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.center()
@@ -171,7 +174,7 @@ final class FloatingPanel: NSPanel {
         return true
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if model.committing { return .terminateCancel }
+        if model.committing || model.ejecting { return .terminateCancel }
         model.cancel()
         return .terminateNow
     }

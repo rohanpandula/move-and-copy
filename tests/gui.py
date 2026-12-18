@@ -166,6 +166,7 @@ subprocess.run(
         "Model.swift",
         "Settings.swift",
         "Preferences.swift",
+        "Workflow.swift",
         "-o",
         str(app / "Contents/MacOS/MoveCopy"),
     ],

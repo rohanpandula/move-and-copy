@@ -2,8 +2,8 @@ import AppKit
 import SwiftUI
 
 let blue = Color(red: 0.015, green: 0.45, blue: 0.975)
-let ink = Color(red: 0.085, green: 0.1, blue: 0.135)
-let muted = Color(red: 0.31, green: 0.34, blue: 0.39)
+let ink = Color(nsColor: .labelColor)
+let muted = Color(nsColor: .secondaryLabelColor)
 let green = Color(red: 0.04, green: 0.62, blue: 0.31)
 
 struct CardShape: Shape {
@@ -14,7 +14,8 @@ struct CardShape: Shape {
         p.addLine(to: CGPoint(x: r.width - 10, y: 0))
         p.addLine(to: CGPoint(x: r.width, y: 10))
         p.addLine(to: CGPoint(x: r.width, y: r.height - 4))
-        p.addQuadCurve(to: CGPoint(x: r.width - 4, y: r.height), control: CGPoint(x: r.width, y: r.height))
+        p.addQuadCurve(
+            to: CGPoint(x: r.width - 4, y: r.height), control: CGPoint(x: r.width, y: r.height))
         p.addLine(to: CGPoint(x: 4, y: r.height))
         p.addQuadCurve(to: CGPoint(x: 0, y: r.height - 4), control: CGPoint(x: 0, y: r.height))
         p.closeSubpath()
@@ -64,7 +65,7 @@ struct ButtonLook: ButtonStyle {
         configuration.label.font(.system(size: 13, weight: primary ? .semibold : .medium))
             .foregroundStyle(primary ? .white : ink)
             .padding(.horizontal, 14).frame(maxWidth: .infinity).frame(height: height)
-            .background(Capsule().fill(primary ? blue : Color.black.opacity(0.075)))
+            .background(Capsule().fill(primary ? blue : Color.primary.opacity(0.075)))
             .overlay(Capsule().stroke(.black.opacity(0.04), lineWidth: 0.7))
             .opacity(configuration.isPressed ? 0.66 : 1).contentShape(Capsule())
     }
@@ -111,18 +112,20 @@ struct Selection: View {
                             .system(size: 12.5, weight: value == item ? .semibold : .regular))
                     }.frame(maxWidth: .infinity).frame(height: 26)
                         .background(
-                            RoundedRectangle(cornerRadius: 9).fill(value == item ? .white : .clear).shadow(
+                            RoundedRectangle(cornerRadius: 9).fill(
+                                value == item ? Color(nsColor: .controlBackgroundColor) : .clear
+                            ).shadow(
                                 color: .black.opacity(value == item ? 0.16 : 0), radius: 1.5, y: 1)
                         ).contentShape(Rectangle())
                 }.buttonStyle(.plain)
             }
-        }.padding(3).background(Color.black.opacity(0.073), in: RoundedRectangle(cornerRadius: 11))
+        }.padding(3).background(Color.primary.opacity(0.073), in: RoundedRectangle(cornerRadius: 11))
     }
 }
 extension View {
     func insetBox() -> some View {
         self.padding(.horizontal, 12).padding(.vertical, 4).background(
-            Color.black.opacity(0.045), in: RoundedRectangle(cornerRadius: 13))
+            Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 13))
     }
     func note() -> some View {
         self.font(.system(size: 12)).foregroundStyle(muted).lineSpacing(1.6).fixedSize(

@@ -131,6 +131,67 @@ class Tests(unittest.TestCase):
             with e.Server() as server, self.assertRaisesRegex(e.Problem, r"^media\.example:2222: "):
                 server.call("hash", "missing")
 
+    def test_scan_matches_renamed_photos_and_rechecks(self):
+        self.preexisting()
+        doc = e.scan(self.v)
+        photo = next(g for g in doc["groups"] if g["kind"] == "photo")["files"][0]
+        self.assertTrue(photo["exists"])
+        self.assertTrue(photo["dest"].endswith("/renamed.jpg"))
+        (self.jpg / "renamed.jpg").unlink()
+        with self.assertRaisesRegex(e.Problem, "no longer on the server"):
+            self.runjob(doc, "photo", True)
+        self.assertTrue(self.photo.exists())
+
+    def test_offline_photos_recheck_without_metadata(self):
+        with patch.object(e, "Server", side_effect=e.Problem("offline")):
+            doc = e.scan(self.v)
+        self.assertEqual(doc["photoError"], "offline")
+        with patch.object(e, "metadata", side_effect=AssertionError("Unnecessary rescan")):
+            self.assertNotIn("photoError", e.check_photos(doc))
+
+    def test_lightroom_handoff_only_after_completion(self):
+        with patch.object(e.Path, "home", return_value=self.base), patch.dict(os.environ, MC_PREPARE="1"):
+            doc = e.scan(self.v)
+            jobs = self.base / "Library/Application Support/Move & Copy/Lightroom/requests"
+            result = self.runjob(doc, "photo", False, server=self.sorter())
+            job, = jobs.glob("*.json")
+            self.assertEqual(list(json.loads(job.read_text())), ["2026-12-06/jpg/photo.jpg"])
+            self.assertEqual(result["photos"], ["sorted/2026-12-06/jpg/photo.jpg"])
+            self.assertTrue(self.photo.exists())
+
+    def test_lightroom_skips_only_new_photos(self):
+        with patch.object(e.Path, "home", return_value=self.base), patch.dict(os.environ, MC_PREPARE="0"):
+            self.runjob(e.scan(self.v), "both", False, server=self.sorter())
+            state = self.base / "Library/Application Support/Move & Copy/Lightroom"
+            marker, = (state / "skip").glob("*")
+            self.assertEqual(marker.name, str(self.photo.stat().st_size) + "-" +
+                             e.hashlib.sha256(self.photo.read_bytes()).hexdigest())
+            self.assertFalse((state / "requests").exists())
+
+    def test_pause_stops_at_boundary(self):
+        meter = e.Meter(100, "Copying")
+        meter.done = 25
+        events = []
+        with patch.object(e, "paused", True), patch.object(e, "emit", lambda **row: events.append(row)):
+            with patch.object(e.time, "sleep", lambda _: e.set_pause(e.signal.SIGUSR2, None)):
+                e.wait_for_resume(meter)
+        self.assertEqual(events[0]["phase"], "Paused")
+        self.assertEqual(events[0]["fraction"], 0.25)
+
+    def test_ejection_refuses_non_card_and_changed_drive(self):
+        with patch.object(e.sys, "argv", ["worker", "eject"]), patch.object(e.subprocess, "run") as run:
+            with patch.object(e.sys.stdin, "readline",return_value=json.dumps(self.v)):
+                with self.assertRaises(e.Problem):
+                    e.main()
+            with patch.object(e.sys.stdin, "readline",return_value=json.dumps(dict(self.v, card=True, node="disk4s1"))):
+                with self.assertRaises(e.Problem):
+                    e.main()
+            run.assert_not_called()
+            self.v.update(card=True, node="disk4s1")
+            with patch.object(e.sys.stdin, "readline",return_value=json.dumps(self.v)):
+                e.main()
+            self.assertEqual(run.call_args[0][0], ["/usr/sbin/diskutil","eject","disk4s1"])
+
     def test_full_copy_move(self):
         d = e.scan(self.v)
         self.assertEqual([g["kind"] for g in d["groups"]], ["video", "photo"])

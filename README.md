@@ -1,16 +1,16 @@
 # Move & Copy
 
-Move & Copy is a macOS menu bar app for importing photos and videos from a camera, memory card or external drive to your own server over SSH. Preview the destination and choose whether to keep the originals on the card. The app skips verified duplicates and checks every transfer.
+Import photos and videos from a camera, card or external drive to your own server from the macOS menu bar. Move & Copy shows what’s already there, copies only what’s missing and verifies the files on the server.
 
-[**Download Move & Copy 1.4 for Mac**](https://github.com/rohanpandula/move-and-copy/releases/download/v1.4/Move-and-Copy-1.4.dmg) · [Release notes and checksum](https://github.com/rohanpandula/move-and-copy/releases/tag/v1.4)
+[**Download Move & Copy 1.5 for Mac**](https://github.com/rohanpandula/move-and-copy/releases/download/v1.5/Move-and-Copy-1.5.dmg) · [Release notes](https://github.com/rohanpandula/move-and-copy/releases/tag/v1.5) · [SHA-256 checksum](https://github.com/rohanpandula/move-and-copy/releases/download/v1.5/Move-and-Copy-1.5.dmg.sha256)
 
 **macOS 14+ · Apple silicon and Intel · Signed and notarized**
 
-Use it to send footage to a studio server, add photos to a home library or finish importing a card after a wireless upload. You don’t need to mount a network share on your Mac.
+The Mac app includes Python and ExifTool. You’ll need a server with SSH and Python 3.11+. For photos, you’ll also need a sorter on the server. Videos go straight to dated folders.
 
 [Server requirements](#server-requirements) · [Setup](#setup) · [First transfer](#first-transfer) · [Settings](#settings) · [Troubleshooting](#troubleshooting) · [Build from source](#build-from-source)
 
-![Move & Copy walkthrough with sample files. Test the server, preview destinations, ignore an SSD, enable Copy only and copy a video with its camera files. After verification, return to the photos without rescanning.](docs/move-and-copy.gif)
+![Move & Copy 1.5 walkthrough with a sample card. Review 16 matches and 10 new items, test the server, set destinations, ignore an SSD, then watch the copy speed, verification and card ejection.](docs/move-and-copy.gif)
 
 ## Where your files go
 
@@ -81,16 +81,16 @@ When macOS asks, allow **Local Network** to reach your server and **Removable Vo
 
 ## First transfer
 
-Plug in a card or a camera in USB mass storage mode. By default, the app scans automatically and waits for approval. Select **Photos**, **Videos** or **Both**, then open **Show files**. Try **Copy** first to test writing and verification.
+1. **Connect your camera or card.** Use USB mass storage mode for a camera. By default, Move & Copy scans automatically and waits for your approval.
+2. **Choose Photos, Videos or Both.** The filmstrip helps you identify the card. Check how many items are new and how many already match your library. Open **Review** to check destinations and **Show files** to see individual files, including camera metadata.
+3. **Choose Copy** to keep your originals. If everything already matches, the button reads **Verify** and rechecks the server copies. To remove originals after verification, open the arrow next to the button and choose **Move**.
+4. **Watch the transfer.** The panel shows speed, remaining time and verification progress. Pause takes effect after the current file. Open **Show Details** to see the current filename or stop before cleanup begins.
+5. **Wait for Safe to disconnect** or eject the device in Finder. Automatic ejection applies to single-volume removable camera cards with a `DCIM` folder after a full import with no skipped files. Partial imports stay mounted.
 
-| Action | What happens to the originals |
-| --- | --- |
-| **Copy** | All originals stay on the device. |
-| **Move** | After verification, the app removes every selected original, **including verified duplicates** already in the library. |
+> [!WARNING]
+> **Move removes every selected original, including files that were already on the server.** The entire batch must pass verification first. Move & Copy doesn’t create a separate backup or wait for one. To keep originals until your backup finishes, use **Copy**. You can hide Move in **Settings → Transfers → Copy only**.
 
-To hide Move, enable **Settings → Transfers → Copy only**. Keep a separate backup of your library.
-
-**Want the videos first?** Choose **Videos → Copy**, then **Review photos**. You can reopen **Review** while the card stays connected. Use **Scan again** if the files change.
+**Want the videos first?** Choose **Videos → Copy**, then **Review photos**. You can return to the remaining photos without rescanning while the card stays connected. Choose **Scan again** if the files change.
 
 ## Settings
 
@@ -100,7 +100,7 @@ Click the gear in the menu bar panel when no scan or transfer is running. **Save
 
 | Page | What you can change |
 | --- | --- |
-| **General** | Open at login, scan at launch or on connection, choose the default media selection, scan the entire drive or only `DCIM` and `PRIVATE`, play a sound and show the receipt in Finder. |
+| **General** | Open at login, scan at launch or on connection, choose the default media selection, scan the entire drive or only `DCIM` and `PRIVATE`, eject eligible cards after a full import, play a sound and show the receipt in Finder. |
 | **Server** | Edit the SSH host, port and library path. Test the connection before saving. |
 | **Folders** | Set the photo inbox, sorted library and video folder names. Preview both routes or restore the defaults. |
 | **Drives** | Ignore connected drives by name or add a volume or partition UUID. Exclusions survive renaming. Internal disks, disk images and network shares are always skipped. |
@@ -115,10 +115,18 @@ Click the gear in the menu bar panel when no scan or transfer is running. **Save
 
 Changing the server, folder names, scan scope or drive exclusions clears saved reviews. Folder changes leave existing files and the server’s sorter untouched. If you change the video folder, clips in the old folder may be copied again.
 
-<details>
-<summary>Optional Lightroom Classic integration</summary>
+**Recent Imports** shows up to 50 receipts from this Mac. **Library Health** can show catalog and backup status when a separate integration is configured.
 
-The **Lightroom** page appears when the separate FTPDropbox plug-in is installed. It shows the current import mode. The DMG doesn’t include the plug-in. Change imports, background previews and camera presets in **Library → Plug-in Extras → FTPDropbox Settings** in Lightroom Classic. Manage XMP writes under **Catalog Settings → Metadata**.
+<details>
+<summary>Optional Lightroom Classic and backup integrations</summary>
+
+The public download and source tree include the Mac controls. The FTPDropbox Lightroom Classic plug-in and backup adapter are separate and aren’t included. Installing a photo sorter alone won’t enable these features.
+
+With the plug-in installed, **Settings → Lightroom** shows the import mode. When its server and folders match your library, you can choose a preset for each camera, set a preview size and turn on notifications. Presets apply to new RAW files without saved edits. Turning off preparation for a transfer skips newly copied photos. Wireless uploads follow their own settings.
+
+**Ready to edit** means Lightroom has added the photos to the catalog and confirmed their previews. The plug-in requests JPEG previews through the Lightroom SDK. Adobe’s **Build Standard-Sized Previews** command is a separate operation.
+
+In Lightroom Classic, manage automatic imports under **Library → Plug-in Extras → FTPDropbox Settings** and XMP writes under **Catalog Settings → Metadata**.
 
 </details>
 
@@ -134,7 +142,7 @@ Choose **Receipt** after a transfer or **Settings → Transfers → Show receipt
 
 | What happened | What to check |
 | --- | --- |
-| The drive doesn’t appear | Check **Settings → Drives** and the camera’s USB mode. In **System Settings → Privacy & Security → Files and Folders**, check removable volume access. Choose **Refresh drives** in the menu bar panel. |
+| The drive doesn’t appear | Check **Settings → Drives** and the camera’s USB mode. In **System Settings → Privacy & Security → Files and Folders**, check removable volume access. Choose **More → Refresh drives** in the menu bar panel. |
 | The server check fails | Check **System Settings → Privacy & Security → Local Network**, then retry the SSH command above. Confirm the host path and folder names and select **Test connection**. |
 | Photo sorting timed out | Check the receipt, inbox and sorter logs. A rejected file, a slow sorter or a metadata change can prevent verification. The originals stay on the device when sorting times out. |
 | Some files remain after Move | Review skipped files before formatting the card. Unselected media, unsupported formats and shared camera databases can remain. |
