@@ -25,6 +25,7 @@ final class FloatingPanel: NSPanel {
 
     var listeners = [NSObjectProtocol]()
     func applicationDidFinishLaunching(_ n: Notification) {
+        LaptopPackages.shared.configure(model.prefs.watchExports)
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.image = NSImage(
             systemSymbolName: "sdcard", accessibilityDescription: "Move & Copy")
@@ -143,6 +144,7 @@ final class FloatingPanel: NSPanel {
         let next = saved
         saved = nil
         model.closeSettings(next)
+        LaptopPackages.shared.configure(model.prefs.watchExports)
     }
     func position() {
         guard let screen = item.button?.window?.screen ?? NSScreen.main else { return }
@@ -174,7 +176,7 @@ final class FloatingPanel: NSPanel {
         return true
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if model.committing || model.ejecting { return .terminateCancel }
+        if LaptopPackages.shared.busy || model.committing || model.ejecting { return .terminateCancel }
         model.cancel()
         return .terminateNow
     }

@@ -20,6 +20,9 @@ clean() {
 }
 clean "$contents/MacOS/MediaWorker" self-test
 clean /usr/bin/sips -s format jpeg "$contents/Resources/Preview.icns" --out sample.jpg >/dev/null
+# Exercise the separate catalog entry point in the isolated runtime.
+if clean "$contents/MacOS/MediaWorker" catalog "$tmp/no-catalog" > result.json; then exit 1; fi
+grep -q 'Choose the .lrcat file' result.json
 kind=$(clean /usr/bin/perl "$contents/Resources/ExifTool/exiftool" -config '' -s3 -FileType sample.jpg)
 [[ "$kind" == JPEG ]]
 echo "Universal bundle, isolated interpreter and JPEG metadata checks passed."

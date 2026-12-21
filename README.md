@@ -2,13 +2,13 @@
 
 Import photos and videos from a camera, card or external drive to your own server from the macOS menu bar. Move & Copy shows what’s already there, copies only what’s missing and verifies the files on the server.
 
-[**Download Move & Copy 1.5 for Mac**](https://github.com/rohanpandula/move-and-copy/releases/download/v1.5/Move-and-Copy-1.5.dmg) · [Release notes](https://github.com/rohanpandula/move-and-copy/releases/tag/v1.5) · [SHA-256 checksum](https://github.com/rohanpandula/move-and-copy/releases/download/v1.5/Move-and-Copy-1.5.dmg.sha256)
+[**Download Move & Copy 1.6 for Mac**](https://github.com/rohanpandula/move-and-copy/releases/download/v1.6/Move-and-Copy-1.6.dmg) · [Release notes](https://github.com/rohanpandula/move-and-copy/releases/tag/v1.6) · [SHA-256 checksum](https://github.com/rohanpandula/move-and-copy/releases/download/v1.6/Move-and-Copy-1.6.dmg.sha256)
 
 **macOS 14+ · Apple silicon and Intel · Signed and notarized**
 
 The Mac app includes Python and ExifTool. You’ll need a server with SSH and Python 3.11+. For photos, you’ll also need a sorter on the server. Videos go straight to dated folders.
 
-[Server requirements](#server-requirements) · [Setup](#setup) · [First transfer](#first-transfer) · [Settings](#settings) · [Troubleshooting](#troubleshooting) · [Build from source](#build-from-source)
+[Server requirements](#server-requirements) · [Setup](#setup) · [First transfer](#first-transfer) · [Prepare for Laptop](#prepare-for-laptop) · [Settings](#settings) · [Troubleshooting](#troubleshooting) · [Build from source](#build-from-source)
 
 ![Move & Copy 1.5 walkthrough with a sample card. Review 16 matches and 10 new items, test the server, set destinations, ignore an SSD, then watch the copy speed, verification and card ejection.](docs/move-and-copy.gif)
 
@@ -92,6 +92,18 @@ When macOS asks, allow **Local Network** to reach your server and **Removable Vo
 
 **Want the videos first?** Choose **Videos → Copy**, then **Review photos**. You can return to the remaining photos without rescanning while the card stays connected. Choose **Scan again** if the files change.
 
+## Prepare for Laptop
+
+Take one Lightroom Classic shoot with you. Move & Copy 1.6 checks an exported catalog and puts it in a local ZIP with its edits, cached previews and any Smart Previews you included. The original photos stay where they are. This feature works without the FTPDropbox plug-in.
+
+1. In Lightroom Classic, select the photos and choose **File → Export as Catalog**. Check **Include available previews** and uncheck **Export negative files**. For offline editing, also check **Build / Include Smart Previews**.
+2. In Move & Copy, choose **More → Prepare for Laptop → Choose Exported Catalog**. Pick the exported `.lrcat` file. Review the photo count, size and preview coverage, then click **Create ZIP**.
+3. When the ZIP is verified, click **Show in Finder**. Copy the ZIP to the laptop and unzip it on local storage. Open the exported `.lrcat` with its previews beside it. Keep this catalog separate until you decide how to bring edits back.
+
+**For repeat exports**, turn on **Settings → Laptop → Automatically package Lightroom exports** and click **Save**. In Lightroom, export each shoot under a unique name inside `~/Pictures/Move & Copy/Exports/`. Leave Move & Copy running. It checks for stable exports every 30 seconds and writes verified ZIPs to `~/Pictures/Move & Copy/Packages/`. It never sends them to another computer.
+
+The feature was tested with Lightroom Classic 16.0.1 on macOS. Verification checks the archive against the exported files. Lightroom may rebuild previews on another computer. If any are missing, build Standard previews in Lightroom and export the shoot again. The ZIP contains photos in preview form, edits and catalog metadata. Treat it as private.
+
 ## Settings
 
 Click the gear in the menu bar panel when no scan or transfer is running. **Save** applies changes across all pages. **Cancel** or closing the window discards them.
@@ -100,6 +112,7 @@ Click the gear in the menu bar panel when no scan or transfer is running. **Save
 
 | Page | What you can change |
 | --- | --- |
+| **Laptop** | Inspect and package a Lightroom export, or watch the local Exports folder. Automatic packaging is off by default. |
 | **General** | Open at login, scan at launch or on connection, choose the default media selection, scan the entire drive or only `DCIM` and `PRIVATE`, eject eligible cards after a full import, play a sound and show the receipt in Finder. |
 | **Server** | Edit the SSH host, port and library path. Test the connection before saving. |
 | **Folders** | Set the photo inbox, sorted library and video folder names. Preview both routes or restore the defaults. |
@@ -161,6 +174,7 @@ The remaining tests use a development Python 3.11+ and FFmpeg to generate dispos
 
 ```sh
 python3 -B tests/run.py
+python3 -B tests/portable.py
 python3 -B tests/gui.py
 python3 -B tests/card.py
 ```

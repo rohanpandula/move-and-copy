@@ -19,6 +19,7 @@ struct Preferences: Equatable {
     var graph = true
     var eta = true
     var binary = false
+    var watchExports = false
     var prepare = true
     var notifyReady = true
     var ejectCamera = true
@@ -54,6 +55,7 @@ struct Preferences: Equatable {
         read("graph", &p.graph)
         read("eta", &p.eta)
         read("binary", &p.binary)
+        read("watchExports", &p.watchExports)
         read("prepare", &p.prepare)
         read("notifyReady", &p.notifyReady)
         read("ejectCamera", &p.ejectCamera)
@@ -77,7 +79,7 @@ struct Preferences: Equatable {
             "clips": clips, "excluded": identifiers, "driveNames": driveNames, "media": media.rawValue,
             "scanAtLaunch": scanAtLaunch, "scanOnConnect": scanOnConnect, "cameraOnly": cameraOnly,
             "copyOnly": copyOnly, "confirmMove": confirmMove, "sortMinutes": sortMinutes,
-            "prepare": prepare, "notifyReady": notifyReady, "ejectCamera": ejectCamera,
+            "watchExports": watchExports, "prepare": prepare, "notifyReady": notifyReady, "ejectCamera": ejectCamera,
             "graph": graph, "eta": eta, "binary": binary, "sound": sound, "showReceipt": showReceipt,
         ]
         for (key, value) in fields { store.set(value, forKey: key) }

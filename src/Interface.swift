@@ -86,6 +86,8 @@ struct Panel: View {
                 Button("Recent Imports") { m.open(.history) }
                 Button("Library Health") { m.open(.health) }
                 Menu("More") {
+                    Button("Prepare for Laptop…") { m.open(.laptop) }
+                    Divider()
                     Button("Refresh drives") { m.discover() }
                     Button("Check server") { m.health() }
                     Button("Show receipts in Finder") { revealReceipts() }
@@ -636,6 +638,7 @@ struct Panel: View {
                         }
                     }.font(.callout)
                 }
+                if m.ready { Button("Prepare for Laptop…") { m.open(.laptop) } }
                 if m.canEject { Button("Eject card") { m.eject() } }
                 if !m.ejecting && !m.ejected && m.reviews[m.volume.str("path")] != nil && !m.groups.isEmpty {
                     let other = m.otherMedia

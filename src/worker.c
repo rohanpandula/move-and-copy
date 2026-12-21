@@ -5,6 +5,7 @@
 #include <libgen.h>
 #include <limits.h>
 #include <stdlib.h>
+#include <string.h>
 
 static void check(PyStatus status) {
     if (PyStatus_Exception(status)) Py_ExitStatusException(status);
@@ -25,7 +26,8 @@ int main(int argc, char **argv) {
     char *libraries, *stdlib, *script;
     if (asprintf(&libraries, "%s/../Frameworks", bin) < 0 ||
         asprintf(&stdlib, "%s/../Resources/python.zip", bin) < 0 ||
-        asprintf(&script, "%s/../Resources/engine.py", bin) < 0) return 1;
+        asprintf(&script, "%s/../Resources/%s.py", bin,
+                 argc > 1 && !strcmp(argv[1], "catalog") ? "catalog" : "engine") < 0) return 1;
 
     PyConfig cfg;
     PyConfig_InitIsolatedConfig(&cfg);

@@ -40,7 +40,7 @@ install_name_tool -id '@executable_path/../Frameworks/libpython3.14.dylib' "$lib
 )
 # Use Python's built-in SHA implementations so openssl is not a runtime dependency.
 for mod in _bisect _blake2 _elementtree _hmac _json _md5 _posixsubprocess _random \
-           _sha1 _sha2 _sha3 _struct _uuid array binascii fcntl math pyexpat select unicodedata zlib; do
+           _sqlite3 _sha1 _sha2 _sha3 _struct _uuid array binascii fcntl math pyexpat select unicodedata zlib; do
     cp "$stdlib/lib-dynload/$mod.cpython-314-darwin.so" "$libs/"
 done
 xcrun clang -arch arm64 -arch x86_64 -mmacosx-version-min=14.0 -Os \
