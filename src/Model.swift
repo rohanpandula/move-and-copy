@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import DiskArbitration
 import SwiftUI
 import UserNotifications
 
@@ -13,17 +14,78 @@ extension Dictionary where Key == String, Value == Any {
 func amount(_ n: Double) -> String {
     ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .decimal)
 }
+func formatDuration(_ seconds: Double) -> String {
+    let s = max(1, Int(round(seconds)))
+    if s < 60 { return "\(s)s" }
+    let m = s / 60
+    let rem = s % 60
+    if m < 60 { return rem == 0 ? "\(m)m" : "\(m)m \(rem)s" }
+    let h = m / 60
+    let rm = m % 60
+    return rm == 0 ? "\(h)h" : "\(h)h \(rm)m"
+}
+func prettyCamera(_ model: String) -> String {
+    let map: [String: String] = [
+        "NIKON Z f": "Nikon Zf",
+        "NIKON Z 8": "Nikon Z8",
+        "NIKON Z 9": "Nikon Z9",
+        "NIKON Z 6_3": "Nikon Z6 III",
+        "NIKON Z 7_2": "Nikon Z7 II",
+        "NIKON Z 6_2": "Nikon Z6 II",
+        "ILCE-7CR": "Sony α7CR",
+        "ILCE-7RM6": "Sony α7R VI",
+        "ILCE-7RM5": "Sony α7R V",
+        "ILCE-7RM4": "Sony α7R IV",
+        "ILCE-7M4": "Sony α7 IV",
+        "ILCE-7CM2": "Sony α7C II",
+        "ILCE-1": "Sony α1",
+        "ILCE-1M2": "Sony α1 II",
+        "ILCE-9M3": "Sony α9 III",
+        "ILME-FX3": "Sony FX3",
+        "ILME-FX30": "Sony FX30",
+        "ZV-E1": "Sony ZV-E1",
+        "Canon EOS R5m2": "Canon EOS R5 II",
+    ]
+    return map[model] ?? model
+}
 enum Screen { case idle, scan, choose, transfer, done, error }
 final class Agent: ObservableObject {
-    @Published var screen: Screen = .idle
+    @Published var screen: Screen = .idle { didSet { onMenuUpdate() } }
     @Published var online: String = ""
+    @Published var serverFreeBytes: Double = 0
+    @Published var serverTotalBytes: Double = 0
     @Published private(set) var prefs = Preferences.load()
     private var generation = UUID()
+    init() { refreshLinkState() }
     var configured: Bool { prefs.problem == nil }
     var connectionStatus: String {
-        if !online.isEmpty { return online }
-        return configured
-            ? "\(prefs.libraryName) on \(prefs.serverName)" : "Set up your server in Settings"
+        let base: String
+        if !online.isEmpty {
+            base = online
+        } else {
+            base = configured
+                ? "\(prefs.libraryName) on \(prefs.serverName)" : "Set up your server in Settings"
+        }
+        if configured && serverFreeBytes > 0 && !base.contains("free") && !base.contains("Can’t reach")
+            && !base.contains("Checking")
+        {
+            return base + " · \(amount(serverFreeBytes)) free"
+        }
+        return base
+    }
+    var lowServerSpace: Bool {
+        serverFreeBytes > 0 && (newBytes + 10_000_000_000) > serverFreeBytes
+    }
+    var outOfServerSpace: Bool {
+        serverFreeBytes > 0 && newBytes > serverFreeBytes
+    }
+    var hasFutureDate: Bool {
+        let fmt = DateFormatter()
+        fmt.calendar = Calendar(identifier: .gregorian)
+        fmt.dateFormat = "yyyy-MM-dd"
+        guard let tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: Date()) else { return false }
+        let cutoff = fmt.string(from: tomorrow)
+        return groups.contains { $0.str("day") > cutoff }
     }
     var onSettings: () -> Void = {}
     var settingsPage: SettingsPage?
@@ -63,7 +125,10 @@ final class Agent: ObservableObject {
                 generation = UUID()
                 testing = false
                 online = ""
+                serverFreeBytes = 0
+                serverTotalBytes = 0
                 devices.removeAll()
+                capacities.removeAll()
                 reviews.removeAll()
                 lastSelection.removeAll()
                 pending.removeAll()
@@ -76,6 +141,7 @@ final class Agent: ObservableObject {
                 selectAvailable(next.media)
             }
             if !next.scanOnConnect { pending.removeAll() }
+            refreshLinkState()
         }
         if screen == .idle && !pending.isEmpty { reset() } else { onShow() }
     }
@@ -105,7 +171,10 @@ final class Agent: ObservableObject {
         testing = true
         online = "Checking \(prefs.serverName)…"
         DispatchQueue.global(qos: .utility).async { [prefs] in
-            let success = Agent.request(["health"], prefs: prefs)?.flag("reachable") == true
+            let res = Agent.request(["health"], prefs: prefs)
+            let success = res?.flag("reachable") == true
+            let free = res?.num("free") ?? 0
+            let total = res?.num("total") ?? 0
             let msg =
                 success
                 ? "\(prefs.libraryName) on \(prefs.serverName) is reachable"
@@ -113,6 +182,8 @@ final class Agent: ObservableObject {
             DispatchQueue.main.async {
                 guard requested == self.generation else { return }
                 self.online = msg
+                self.serverFreeBytes = success ? free : 0
+                self.serverTotalBytes = success ? total : 0
                 self.testing = false
                 NSLog("Move & Copy connectivity check: %@", msg)
             }
@@ -120,11 +191,11 @@ final class Agent: ObservableObject {
     }
     var settings = false
     @Published var selected: Mode = .both
-    @Published var status: J = [:]
+    @Published var status: J = [:] { didSet { onMenuUpdate() } }
     @Published var receipt = ""
     @Published var progress = [Double]()
     @Published var result: J = [:]
-    @Published var pauseRequested = false
+    @Published var pauseRequested = false { didSet { onMenuUpdate() } }
     func togglePause() {
         guard let p = process, p.isRunning, screen == .transfer,
             ["Copying", "Paused"].contains(status.str("phase"))
@@ -140,9 +211,29 @@ final class Agent: ObservableObject {
     @Published var preview: J = [:]
     @Published var backup: J = [:]
     @Published var thumbnails: [NSImage?] = []
+    @Published var lightroomActive = false
+    @Published var lightroomMode = ""
+    @Published var previewWidth = 2560
+    static let lightroomIcon: NSImage? = LibraryLink.appURL.map {
+        NSWorkspace.shared.icon(forFile: $0.path)
+    }
+    var onLayout: () -> Void = {}
+    var onMenuUpdate: () -> Void = {}
+    func refreshLinkState() {
+        DispatchQueue.global(qos: .utility).async {
+            let mode = LibraryLink.mode
+            let active = ["auto", "manual"].contains(mode)
+            let width = PresetOptions.load().width
+            DispatchQueue.main.async {
+                if self.lightroomMode != mode { self.lightroomMode = mode }
+                if self.lightroomActive != active { self.lightroomActive = active }
+                if self.previewWidth != width { self.previewWidth = width }
+            }
+        }
+    }
     var linked: Bool { LibraryLink.matches(prefs) }
     var preparing: Bool {
-        linked && prepare && selected.photosOn && !pics.isEmpty && LibraryLink.active
+        linked && prepare && selected.photosOn && !pics.isEmpty && lightroomActive
     }
     var awaiting = false
     var shouldEject = false
@@ -168,20 +259,21 @@ final class Agent: ObservableObject {
             ($0.files.first?.str("rel") ?? "", $0.str("kind") == "video")
         }
         DispatchQueue.global(qos: .utility).async {
-            let images = paths.map { item -> NSImage? in
-                let (rel, video) = item
+            var images = [NSImage?](repeating: nil, count: paths.count)
+            let lock = NSLock()
+            DispatchQueue.concurrentPerform(iterations: paths.count) { idx in
+                let (rel, video) = paths[idx]
                 let url = root.appendingPathComponent(rel)
-                guard url.resolvingSymlinksInPath() == url else { return nil }
+                guard url.resolvingSymlinksInPath() == url else { return }
+                var thumb: NSImage?
                 if video {
                     let gen = AVAssetImageGenerator(asset: AVURLAsset(url: url))
                     gen.appliesPreferredTrackTransform = true
                     gen.maximumSize = CGSize(width: 220, height: 220)
                     if let image = try? gen.copyCGImage(at: .zero, actualTime: nil) {
-                        return NSImage(cgImage: image, size: .zero)
+                        thumb = NSImage(cgImage: image, size: .zero)
                     }
-                    return nil
-                }
-                guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                } else if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
                     let image = CGImageSourceCreateThumbnailAtIndex(
                         source, 0,
                         [
@@ -189,8 +281,14 @@ final class Agent: ObservableObject {
                             kCGImageSourceThumbnailMaxPixelSize: 220,
                             kCGImageSourceCreateThumbnailWithTransform: true,
                         ] as CFDictionary)
-                else { return nil }
-                return NSImage(cgImage: image, size: .zero)
+                {
+                    thumb = NSImage(cgImage: image, size: .zero)
+                }
+                if let thumb {
+                    lock.lock()
+                    images[idx] = thumb
+                    lock.unlock()
+                }
             }
             DispatchQueue.main.async { if self.thumbnailGeneration == id { self.thumbnails = images } }
         }
@@ -200,6 +298,57 @@ final class Agent: ObservableObject {
         ejecting = true
         ejectError = ""
         run(["eject"], volume)
+    }
+    func ejectDevice(_ v: J) {
+        guard !busy && !committing && v.flag("card") else { return }
+        let path = v.str("path")
+        guard devices[path] != nil else { return }
+        DispatchQueue.global(qos: .utility).async { [prefs] in
+            let p = Self.worker(["eject"], prefs: prefs)
+            let writer = Pipe()
+            let out = Pipe()
+            p.standardInput = writer
+            p.standardOutput = out
+            if let data = try? JSONSerialization.data(withJSONObject: v) + Data([10]),
+                (try? p.run()) != nil
+            {
+                try? writer.fileHandleForWriting.write(contentsOf: data)
+                try? writer.fileHandleForWriting.close()
+                _ = out.fileHandleForReading.readDataToEndOfFile()
+                p.waitUntilExit()
+            }
+        }
+    }
+    func openDestinationFolder(_ relFolder: String) -> Bool {
+        let fm = FileManager.default
+        if linked {
+            let sortedRoot = LibraryLink.profile.str("sortedPath")
+            if !sortedRoot.isEmpty, relFolder.hasPrefix(prefs.sorted + "/") {
+                let tail = String(relFolder.dropFirst(prefs.sorted.count + 1))
+                let url = URL(fileURLWithPath: sortedRoot).appendingPathComponent(tail)
+                if fm.fileExists(atPath: url.path) {
+                    return NSWorkspace.shared.open(url)
+                }
+            }
+        }
+        let mounted = URL(fileURLWithPath: "/Volumes/\(prefs.libraryName)").appendingPathComponent(relFolder)
+        if fm.fileExists(atPath: mounted.path) {
+            return NSWorkspace.shared.open(mounted)
+        }
+        return false
+    }
+    func destinationFolderURL(_ relFolder: String) -> URL? {
+        let fm = FileManager.default
+        if linked {
+            let sortedRoot = LibraryLink.profile.str("sortedPath")
+            if !sortedRoot.isEmpty, relFolder.hasPrefix(prefs.sorted + "/") {
+                let tail = String(relFolder.dropFirst(prefs.sorted.count + 1))
+                let url = URL(fileURLWithPath: sortedRoot).appendingPathComponent(tail)
+                if fm.fileExists(atPath: url.path) { return url }
+            }
+        }
+        let mounted = URL(fileURLWithPath: "/Volumes/\(prefs.libraryName)").appendingPathComponent(relFolder)
+        return fm.fileExists(atPath: mounted.path) ? mounted : nil
     }
     func endEject(_ ok: Bool) {
         release()
@@ -223,7 +372,11 @@ final class Agent: ObservableObject {
     func monitor(_ job: String, _ camera: String, _ until: Date, _ notify: Bool) {
         DispatchQueue.global(qos: .utility).async {
             let info = LibraryLink.call("status", (job as NSString).lastPathComponent)
+            let mode = LibraryLink.mode
+            let active = ["auto", "manual"].contains(mode)
             DispatchQueue.main.async {
+                if self.lightroomMode != mode { self.lightroomMode = mode }
+                if self.lightroomActive != active { self.lightroomActive = active }
                 let current = self.receipt == job
                 if current { self.preview = info }
                 if info.num("total") > 0 && info.num("total") == info.num("ready") {
@@ -245,8 +398,9 @@ final class Agent: ObservableObject {
     @Published var doc: J = [:]
     @Published var moving = false
     @Published var committing = false
-    @Published var pending = [J]()
-    @Published var devices = [String: J]()
+    @Published var pending = [J]() { didSet { onMenuUpdate() } }
+    @Published var devices = [String: J]() { didSet { onMenuUpdate() } }
+    @Published var capacities = [String: String]()
     // Valid only for this mount. Never persist a selection across reconnects.
     @Published private(set) var reviews = [String: J]()
     private var lastSelection = [String: Mode]()
@@ -271,9 +425,7 @@ final class Agent: ObservableObject {
     }
     var title: String {
         let model = doc.str("model")
-        if model == "NIKON Z f" { return "Nikon Zf" }
-        if model == "ILCE-7RM6" { return "Sony α7R VI" }
-        return model.isEmpty ? volume.str("name") : model
+        return model.isEmpty ? volume.str("name") : prettyCamera(model)
     }
     static func worker(_ args: [String], prefs: Preferences) -> Process {
         let p = Process()
@@ -283,6 +435,32 @@ final class Agent: ObservableObject {
         p.arguments = args
         p.standardError = FileHandle.standardError
         return p
+    }
+    static func isExternalCandidate(_ url: URL) -> Bool {
+        guard let session = DASessionCreate(kCFAllocatorDefault),
+            let disk = DADiskCreateFromVolumePath(kCFAllocatorDefault, session, url as CFURL),
+            let desc = DADiskCopyDescription(disk) as? [String: Any]
+        else { return true }
+        if (desc[kDADiskDescriptionDeviceInternalKey as String] as? Bool) == true { return false }
+        let proto = (desc[kDADiskDescriptionDeviceProtocolKey as String] as? String) ?? ""
+        if ["Disk Image", "Virtual Interface", "Network"].contains(proto) { return false }
+        if ((desc[kDADiskDescriptionVolumeNameKey as String] as? String) ?? "").uppercased() == "PMHOME" {
+            return false
+        }
+        return true
+    }
+    static func volumeCapacityText(_ url: URL) -> String {
+        guard
+            let vals = try? url.resourceValues(forKeys: [
+                .volumeTotalCapacityKey, .volumeAvailableCapacityKey,
+            ]),
+            let total = vals.volumeTotalCapacity, total > 0
+        else { return "" }
+        if let avail = vals.volumeAvailableCapacity {
+            let used = max(0, total - avail)
+            return "\(amount(Double(used))) used of \(amount(Double(total)))"
+        }
+        return amount(Double(total))
     }
     var probes = [String: UUID]()
     func detect(_ u: URL, auto: Bool) {
@@ -298,12 +476,15 @@ final class Agent: ObservableObject {
                 DispatchQueue.main.async { if self.probes[path] == token { self.probes[path] = nil } }
             }
             guard let info = try? u.resourceValues(forKeys: [.volumeIsLocalKey]),
-                info.volumeIsLocal == true
+                info.volumeIsLocal == true,
+                Self.isExternalCandidate(u)
             else { return }
             guard let v = Agent.request(["probe", path], prefs: prefs)?["vol"] as? J else { return }
+            let cap = Self.volumeCapacityText(u)
             DispatchQueue.main.async {
                 guard self.probes[path] == token && self.devices[path] == nil else { return }
                 self.devices[path] = v
+                if !cap.isEmpty { self.capacities[path] = cap }
                 if auto {
                     if self.screen == .idle && !self.settings {
                         self.scan(v)
@@ -320,6 +501,7 @@ final class Agent: ObservableObject {
         lastSelection[path] = nil
         probes[path] = nil
         devices[path] = nil
+        capacities[path] = nil
         pending.removeAll { $0.str("path") == path }
         if volume.str("path") == path { sourceDisconnected = true }
         if volume.str("path") == path && screen != .done {
@@ -379,6 +561,7 @@ final class Agent: ObservableObject {
         screen = .scan
         pending.removeAll { $0.str("path") == v.str("path") }
         status = ["phase": "Looking for photos and videos"]
+        refreshLinkState()
         onShow()
         run(["scan"], v)
     }
@@ -409,6 +592,7 @@ final class Agent: ObservableObject {
         detail = ""
         settings = false
         screen = .choose
+        refreshLinkState()
         NSLog("Reopened review with %d photos and %d videos", pics.count, movies.count)
         onShow()
     }
@@ -431,8 +615,11 @@ final class Agent: ObservableObject {
                 && (!move || (!prefs.copyOnly && volume.flag("writable")))
         else { return }
         reviews[volume.str("path")] = nil
+        let liveActive = LibraryLink.active
+        lightroomActive = liveActive
+        lightroomMode = LibraryLink.mode
         moving = move
-        awaiting = preparing
+        awaiting = linked && prepare && selected.photosOn && !pics.isEmpty && liveActive
         shouldEject = prefs.ejectCamera && wholeCard && canEject
         ejected = false
         ejectError = ""
@@ -482,6 +669,12 @@ final class Agent: ObservableObject {
         case "receipt": receipt = row.str("receipt")
         case "scan":
             doc = row["doc"] as? J ?? [:]
+            if let sp = doc["serverSpace"] as? J {
+                let free = sp.num("free")
+                let total = sp.num("total")
+                if free > 0 { serverFreeBytes = free }
+                if total > 0 { serverTotalBytes = total }
+            }
             selectAvailable(selected)
             loadFilm()
             reviews[volume.str("path")] = doc
@@ -489,6 +682,7 @@ final class Agent: ObservableObject {
             NSLog("Review ready with %d photos and %d videos", pics.count, movies.count)
             screen = .choose
             release()
+            refreshLinkState()
             onShow()
         case "commit":
             guard moving, screen == .transfer, devices[volume.str("path")] != nil, let pipe = input else {
@@ -512,6 +706,7 @@ final class Agent: ObservableObject {
             release()
             committing = false
             screen = .done
+            refreshLinkState()
             followUp()
             if shouldEject { eject() }
             if prefs.sound { NSSound(named: "Glass")?.play() }

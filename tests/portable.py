@@ -116,6 +116,19 @@ class PortableCatalog(unittest.TestCase):
                 self.pack()
         self.assertEqual(list(self.dest.iterdir()), [])
 
+    def test_previews_db_wal_rejected_during_package(self):
+        orig_file_digest = catalog.hashlib.file_digest
+        wal = Path(str(self.index) + "-wal")
+
+        def create_wal_mid_verify(*args, **kwargs):
+            wal.write_bytes(b"uncommitted wal data")
+            return orig_file_digest(*args, **kwargs)
+
+        with patch.object(catalog.hashlib, "file_digest", side_effect=create_wal_mid_verify):
+            with self.assertRaisesRegex(ValueError, "Close"):
+                self.pack()
+        self.assertEqual(list(self.dest.iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()

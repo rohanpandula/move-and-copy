@@ -45,6 +45,7 @@ final class LaptopPackages: ObservableObject {
         if watch {
             timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.poll()
             }
+            timer?.tolerance = 5
             poll()
         }
     }

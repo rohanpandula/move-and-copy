@@ -13,6 +13,8 @@ import zipfile
 from pathlib import Path
 from urllib.parse import quote
 
+CHUNK = 4 * 1024 * 1024
+
 
 def check(condition, message):
     if not condition:
@@ -102,6 +104,40 @@ def inspect(catalog):
                 size=sum(x[2] for x in files.values()), token=token.hexdigest()), files
 
 
+def verify_unchanged(catalog, files, changed):
+    parent = catalog.parent
+    cache = parent / (catalog.stem + " Previews.lrdata")
+    index = cache / "previews.db"
+    check(not parent.is_symlink(), "Choose the export folder itself.")
+    check(cache.is_dir() and not cache.is_symlink(), "Use an export without links.")
+    check(not catalog.with_suffix(".lrcat.lock").exists(), "Close this catalog in Lightroom first.")
+    for db in (catalog, index):
+        for suffix in ("-wal", "-journal"):
+            side = Path(str(db) + suffix)
+            check(not side.exists() or stamp(side)[2] == 0, "Close the exported catalog and try again.")
+    for path, attributes in files.items():
+        check(not path.parent.is_symlink(), "Use an export without links.")
+        if cache in path.parents:
+            check(not path.parent.parent.is_symlink(), "Preview folder is a link.")
+        check(path.exists() and stamp(path) == attributes, changed)
+    data = catalog.with_suffix(".lrcat-data")
+    smart = parent / (catalog.stem + " Smart Previews.lrdata")
+    for root in (data, smart):
+        check(not root.is_symlink(), "Use an export without links.")
+        expected = {p for p in files if root in p.parents}
+        if not root.exists():
+            check(not expected, changed)
+            continue
+        check(root.is_dir(), "Invalid Lightroom data folder.")
+        actual = set()
+        for item in root.rglob("*"):
+            check(not item.is_symlink(), "Use an export without links.")
+            if item.is_dir() or item.name == ".DS_Store":
+                continue
+            actual.add(item)
+        check(actual == expected, changed)
+
+
 def package(catalog, destination, expected):
     info, files = inspect(catalog)
     changed = "The export changed. Check it again before packaging."
@@ -126,7 +162,7 @@ def package(catalog, destination, expected):
                         check(source.read(2) == b"\xff\xd8", "Invalid JPEG preview. Rebuild previews and export again.")
                         source.seek(0)
                     with archive.open(relative, "w", force_zip64=attributes[2] >= 2**31 - 1) as output:
-                        while chunk := source.read(1024 * 1024):
+                        while chunk := source.read(CHUNK):
                             output.write(chunk)
                             digest.update(chunk)
                 hashes[relative] = digest.digest()
@@ -135,7 +171,7 @@ def package(catalog, destination, expected):
                 with archive.open(member) as reader:
                     check(hashlib.file_digest(reader, "sha256").digest() == digest,
                           "ZIP verification failed. Try again.")
-        check(inspect(catalog)[0]["token"] == expected, changed)
+        verify_unchanged(catalog, files, changed)
         # Atomic, no-replace publication on a local filesystem.
         os.link(temp, target)
     return dict(info, path=str(target))
