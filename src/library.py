@@ -324,9 +324,61 @@ def leaf(x):
     return x
 
 
+_COLD_CACHE = {"key": None, "val": None}
+
+
+def _cold_root():
+    env = os.environ.get("MC_COLD_ROOT", "")
+    key = (os.getcwd(), env)
+    if _COLD_CACHE["key"] == key:
+        return _COLD_CACHE["val"]
+    val = None
+    if env:
+        try:
+            real = os.path.realpath(env)
+            if os.path.isdir(real) and not os.path.islink(env):
+                val = real
+        except OSError:
+            val = None
+    elif sys.platform.startswith("linux"):
+        try:
+            cwd = os.path.realpath(".")
+            parts = cwd.split("/")
+            if len(parts) == 4 and parts[0] == "" and parts[1] == "mnt" and parts[2] not in ("user", "user0", "disks", "remotes"):
+                cand = f"/mnt/user0/{parts[3]}"
+                if os.path.isdir(cand) and not os.path.islink(cand) and os.path.realpath(cand) == cand:
+                    val = cand
+        except OSError:
+            val = None
+    _COLD_CACHE["key"] = key
+    _COLD_CACHE["val"] = val
+    return val
+
+
+def _load_cold_index():
+    idx_path = os.path.join(".panel", "cold-index.json")
+    try:
+        st = os.lstat(idx_path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 64 * 1024 * 1024:
+            return None
+        with open(idx_path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        if not isinstance(raw, dict):
+            return None
+        out = {}
+        for rel, meta in raw.items():
+            if not isinstance(rel, str) or rel.startswith("/") or ".." in rel.split("/"):
+                continue
+            if isinstance(meta, list) and len(meta) >= 1 and isinstance(meta[0], int) and meta[0] > 0:
+                out[rel] = meta[0]
+        return out
+    except (OSError, ValueError):
+        return None
+
+
 @contextlib.contextmanager
-def folder(path, make=False):
-    fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
+def folder(path, make=False, base="."):
+    fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
     try:
         dev = os.fstat(fd).st_dev
         for part in path.split("/"):
@@ -344,6 +396,23 @@ def folder(path, make=False):
         yield fd
     finally:
         os.close(fd)
+
+
+@contextlib.contextmanager
+def _open_sorted_file(parent, name):
+    try:
+        with folder(parent, base=".") as fd:
+            s = fingerprint(os.stat(name, dir_fd=fd, follow_symlinks=False))
+            yield fd, s
+            return
+    except FileNotFoundError:
+        cold = _cold_root()
+        if not cold or not (parent == SORTED or parent.startswith(SORTED + "/")):
+            raise
+    cold = _cold_root()
+    with folder(parent, base=cold) as fd:
+        s = fingerprint(os.stat(name, dir_fd=fd, follow_symlinks=False))
+        yield fd, s
 
 
 def checkpath(p):
@@ -369,8 +438,7 @@ def quick_digest_file(f, size):
 
 def quick_check(p, commit=True):
     parent, name = checkpath(p)
-    with folder(parent) as fd:
-        s = fingerprint(os.stat(name, dir_fd=fd, follow_symlinks=False))
+    with _open_sorted_file(parent, name) as (fd, s):
         key = tuple(s)
         cached = _cache_get(p, key, "quick")
         if cached is not None:
@@ -390,8 +458,7 @@ def quick_check(p, commit=True):
 
 def check(p, read=True, sync=True, commit=True):
     parent, name = checkpath(p)
-    with folder(parent) as fd:
-        s = fingerprint(os.stat(name, dir_fd=fd, follow_symlinks=False))
+    with _open_sorted_file(parent, name) as (fd, s):
         if not read:
             return s
         key = tuple(s)
@@ -465,7 +532,7 @@ def hash_many(paths, sync=False):
     return out
 
 
-def _scan_dir(path, sizes, result):
+def _scan_dir(path, sizes, result, prefix=None):
     try:
         with os.scandir(path) as entries:
             for entry in entries:
@@ -476,11 +543,13 @@ def _scan_dir(path, sizes, result):
                     if entry.is_symlink():
                         continue
                     if entry.is_dir(follow_symlinks=False):
-                        _scan_dir(entry.path, sizes, result)
+                        sub_prefix = f"{prefix}/{name}" if prefix is not None else None
+                        _scan_dir(entry.path, sizes, result, prefix=sub_prefix)
                     elif entry.is_file(follow_symlinks=False):
                         s = entry.stat(follow_symlinks=False)
                         if s.st_size in sizes and stat.S_ISREG(s.st_mode):
-                            result[str(s.st_size)].append(entry.path)
+                            norm = f"{prefix}/{name}" if prefix is not None else entry.path
+                            result[str(s.st_size)].append(norm)
                 except FileNotFoundError:
                     continue
     except FileNotFoundError:
@@ -492,8 +561,9 @@ def index(sizes, days=None):
     result = defaultdict(list)
     with folder(SORTED):
         pass
-    if days:
-        for day in dict.fromkeys(days):
+    day_set = set(dict.fromkeys(days)) if days else None
+    if day_set:
+        for day in day_set:
             leaf(day)
             target = os.path.join(SORTED, day)
             try:
@@ -504,6 +574,39 @@ def index(sizes, days=None):
                 _scan_dir(target, sizes, result)
     else:
         _scan_dir(SORTED, sizes, result)
+    cold = _cold_root()
+    if cold:
+        seen = {p for paths in result.values() for p in paths}
+        cold_idx = _load_cold_index()
+        if cold_idx is not None:
+            for rel, sz in cold_idx.items():
+                if sz not in sizes:
+                    continue
+                if day_set and rel.split("/", 1)[0] not in day_set:
+                    continue
+                norm = f"{SORTED}/{rel}"
+                if norm not in seen:
+                    result[str(sz)].append(norm)
+                    seen.add(norm)
+        else:
+            cold_tmp = defaultdict(list)
+            cold_sorted = os.path.join(cold, SORTED)
+            if day_set:
+                for day in day_set:
+                    target = os.path.join(cold_sorted, day)
+                    try:
+                        st = os.lstat(target)
+                    except FileNotFoundError:
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        _scan_dir(target, sizes, cold_tmp, prefix=f"{SORTED}/{day}")
+            else:
+                _scan_dir(cold_sorted, sizes, cold_tmp, prefix=SORTED)
+            for sz_k, paths in cold_tmp.items():
+                for norm in paths:
+                    if norm not in seen:
+                        result[sz_k].append(norm)
+                        seen.add(norm)
     return result
 
 
@@ -559,11 +662,32 @@ def listdir(parent):
         and (parent == INBOX or parent == "quarantine" or parent.startswith(SORTED + "/")),
         "Invalid folder",
     )
+    out = {}
     try:
         with folder(parent) as fd:
-            return {n.casefold(): n for n in os.listdir(fd) if not n.startswith(".")}
+            out = {n.casefold(): n for n in os.listdir(fd) if not n.startswith(".")}
     except FileNotFoundError:
-        return {}
+        out = {}
+    if parent.startswith(SORTED + "/"):
+        cold = _cold_root()
+        if cold:
+            cold_idx = _load_cold_index()
+            if cold_idx is not None:
+                sub = parent[len(SORTED) + 1:] + "/"
+                for rel in cold_idx:
+                    if rel.startswith(sub):
+                        rest = rel[len(sub):]
+                        if "/" not in rest and not rest.startswith("."):
+                            out.setdefault(rest.casefold(), rest)
+            else:
+                try:
+                    with folder(parent, base=cold) as fd:
+                        for n in os.listdir(fd):
+                            if not n.startswith("."):
+                                out.setdefault(n.casefold(), n)
+                except FileNotFoundError:
+                    pass
+    return out
 
 
 def space():
@@ -676,6 +800,8 @@ def serve():
                             ans = any(n.casefold() == name.casefold() for n in os.listdir(fd))
                     except FileNotFoundError:
                         ans = False
+                    if not ans and parent.startswith(SORTED + "/"):
+                        ans = name.casefold() in listdir(parent)
                 elif op == "store":
                     ans = store(*args, stream)
                 elif op == "lock":

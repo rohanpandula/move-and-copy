@@ -1286,8 +1286,8 @@ def found(server, index, v, f, kind, progress=None, day=None):
     return None
 
 
-def match_batch(server, index, v, items, kind, phase, allow_hints=True):
-    """Distributed O(N) Mac (4-thread) + Tower (8-thread) matcher with preview receipt shortcut."""
+def match_batch(server, index, v, items, kind, phase, allow_hints=True, quick_only=False):
+    """Distributed O(N) Mac (4-thread) + Tower (8-thread) matcher with fast Stage-1 preview/Copy mode."""
     if not items:
         return {}
 
@@ -1390,6 +1390,38 @@ def match_batch(server, index, v, items, kind, phase, allow_hints=True):
             narrowed.append((f, day, opts))
         candidates = narrowed
 
+    def pick_best_path(f, day, allowed_opts):
+        if not allowed_opts:
+            return None
+        if len(allowed_opts) == 1:
+            return allowed_opts[0]
+        disp = display(f)
+        disp_cf = disp.casefold()
+        return min(
+            allowed_opts,
+            key=lambda p: (
+                bool(day and p.split("/")[1] != day),
+                Path(p).name.casefold() != disp_cf,
+                Path(p).name != disp,
+            ),
+        )
+
+    if quick_only:
+        receipt_hints = _load_receipt_index(v.get("uuid", "")) if allow_hints else {}
+        matches = {}
+        for f, day, opts in candidates:
+            if not opts:
+                continue
+            matched = pick_best_path(f, day, opts)
+            if matched is not None:
+                if not f.get("hash") and f.get("quick") and receipt_hints:
+                    key = (v.get("uuid", ""), f["rel"], f["sig"][2], f["sig"][3], f["quick"])
+                    if key in receipt_hints:
+                        f["hash"] = receipt_hints[key]
+                        f["fromReceipt"] = True
+                matches[f["rel"]] = matched
+        return matches
+
     # Stage 2: Simultaneous full SHA-256 verification (byte-budgeted on Tower, O(1) indexed join).
     need_full = [(f, day, opts) for f, day, opts in candidates if opts]
     matches = {}
@@ -1484,7 +1516,7 @@ def match_batch(server, index, v, items, kind, phase, allow_hints=True):
     return matches
 
 
-def plan_videos(doc, server, ix=None):
+def plan_videos(doc, server, ix=None, quick_only=False):
     videos = [g for g in doc["groups"] if g["kind"] == "video"]
     if not videos:
         return
@@ -1492,7 +1524,13 @@ def plan_videos(doc, server, ix=None):
         ix = server.call("index", [g["files"][0]["sig"][2] for g in videos])
     video_items = [(g["files"][0], g["day"]) for g in videos]
     video_matches = match_batch(
-        server, ix, doc["vol"], video_items, "video", f"Checking videos on {server_name()}"
+        server,
+        ix,
+        doc["vol"],
+        video_items,
+        "video",
+        f"Checking videos on {server_name()}",
+        quick_only=quick_only,
     )
     dir_cache = {}
     taken = set()
@@ -1524,15 +1562,24 @@ def plan_videos(doc, server, ix=None):
                 actual_name = names_in_dir[display(item).casefold()]
                 actual_dest = dest_parent + "/" + actual_name
                 item["dest"] = actual_dest
-                if not item.get("hash"):
-                    item["hash"] = readfile(
-                        doc["vol"], item, nocache=item["sig"][2] >= CHUNK, capture_quick=True
+                if quick_only and item["sig"][2] > QUICK_CHUNK * 3:
+                    q = item.get("quick") or quickread(doc["vol"], item)
+                    item["quick"] = q
+                    remote_q = server.call("quick", actual_dest)
+                    require(
+                        remote_q[0] == q and remote_q[1][2] == item["sig"][2],
+                        "Different file already at " + actual_dest + ". No replacement was made.",
                     )
-                    item.pop("fromReceipt", None)
-                require(
-                    server.call("hash", actual_dest, False)[0] == item["hash"],
-                    "Different file already at " + actual_dest + ". No replacement was made.",
-                )
+                else:
+                    if not item.get("hash"):
+                        item["hash"] = readfile(
+                            doc["vol"], item, nocache=item["sig"][2] >= CHUNK, capture_quick=True
+                        )
+                        item.pop("fromReceipt", None)
+                    require(
+                        server.call("hash", actual_dest, False)[0] == item["hash"],
+                        "Different file already at " + actual_dest + ". No replacement was made.",
+                    )
                 item["exists"] = True
             else:
                 item["exists"] = False
@@ -1546,11 +1593,11 @@ def check_videos(doc, server=None, index=None):
     plan = dict(doc, groups=copy.deepcopy([g for g in doc["groups"] if g["kind"] == "video"]))
     try:
         if server is not None:
-            plan_videos(plan, server, ix=index)
+            plan_videos(plan, server, ix=index, quick_only=True)
         else:
             with Server() as srv:
                 srv.call("ping")
-                plan_videos(plan, srv, ix=index)
+                plan_videos(plan, srv, ix=index, quick_only=True)
     except Exception as e:
         doc["videoError"] = str(e) or f"Could not check videos on {server_name()}."
     else:
@@ -1568,7 +1615,9 @@ def check_photos(doc, server=None, index=None):
     try:
         def _run(srv, ix):
             items = [(g["files"][0], g["day"]) for g in photo_groups]
-            matches = match_batch(srv, ix, doc["vol"], items, "photo", f"Checking photos on {server_name()}")
+            matches = match_batch(
+                srv, ix, doc["vol"], items, "photo", f"Checking photos on {server_name()}", quick_only=True
+            )
             for g in photo_groups:
                 f = g["files"][0]
                 path = matches.get(f["rel"])
@@ -1724,7 +1773,7 @@ def checkpoint(v):
     require(volume(v["path"]) == v, "The device changed. Reconnect it and scan again.")
 
 
-def makeplan(doc, groups, s, allow_hints=False, fresh_reads=False):
+def makeplan(doc, groups, s, allow_hints=False, fresh_reads=False, quick_existing=False):
     v = doc["vol"]
     photo_groups = [g for g in groups if g["kind"] == "photo"]
     video_groups = [g for g in groups if g["kind"] == "video"]
@@ -1757,7 +1806,9 @@ def makeplan(doc, groups, s, allow_hints=False, fresh_reads=False):
                     "Invalid video destination",
                 )
                 if f["exists"]:
-                    if not f.get("hash"):
+                    if quick_existing and not f.get("hash"):
+                        f["quick"] = f.get("quick") or quickread(v, f)
+                    elif not f.get("hash"):
                         f["hash"] = readfile(v, f, nocache=f["sig"][2] >= CHUNK, capture_quick=True)
                     existing_video_files.append(f)
                 else:
@@ -1766,15 +1817,40 @@ def makeplan(doc, groups, s, allow_hints=False, fresh_reads=False):
                         video_dir_cache[dest_parent] = s.call("listdir", dest_parent)
 
     if existing_video_files:
-        vhmap = {}
-        for batch in _byte_batches(existing_video_files, lambda item: item["sig"][2]):
-            vhmap.update(s.call("hash_many", [item["dest"] for item in batch], False))
-        for f in existing_video_files:
-            entry = vhmap.get(f["dest"])
-            require(
-                f.get("hash") and entry and entry[0] == f["hash"],
-                f"Video changed on {server_name()}. Scan again.",
-            )
+        if quick_existing:
+            q_need = [f for f in existing_video_files if not f.get("hash")]
+            h_need = [f for f in existing_video_files if f.get("hash")]
+            if q_need:
+                vqmap = {}
+                q_paths = [item["dest"] for item in q_need]
+                for i in range(0, len(q_paths), 64):
+                    vqmap.update(s.call("quick_many", q_paths[i : i + 64]))
+                for f in q_need:
+                    entry = vqmap.get(f["dest"])
+                    require(
+                        f.get("quick") and entry and entry[0] == f["quick"] and entry[1][2] == f["sig"][2],
+                        f"Video changed on {server_name()}. Scan again.",
+                    )
+            if h_need:
+                vhmap = {}
+                for batch in _byte_batches(h_need, lambda item: item["sig"][2]):
+                    vhmap.update(s.call("hash_many", [item["dest"] for item in batch], False))
+                for f in h_need:
+                    entry = vhmap.get(f["dest"])
+                    require(
+                        f.get("hash") and entry and entry[0] == f["hash"],
+                        f"Video changed on {server_name()}. Scan again.",
+                    )
+        else:
+            vhmap = {}
+            for batch in _byte_batches(existing_video_files, lambda item: item["sig"][2]):
+                vhmap.update(s.call("hash_many", [item["dest"] for item in batch], False))
+            for f in existing_video_files:
+                entry = vhmap.get(f["dest"])
+                require(
+                    f.get("hash") and entry and entry[0] == f["hash"],
+                    f"Video changed on {server_name()}. Scan again.",
+                )
     for g in video_groups:
         for f in g["files"]:
             if not f["exists"]:
@@ -1787,7 +1863,14 @@ def makeplan(doc, groups, s, allow_hints=False, fresh_reads=False):
     if photo_groups:
         photo_items = [(g["files"][0], g["day"]) for g in photo_groups]
         matches = match_batch(
-            s, ix, v, photo_items, "photo", "Checking existing photos", allow_hints=allow_hints
+            s,
+            ix,
+            v,
+            photo_items,
+            "photo",
+            "Checking existing photos",
+            allow_hints=allow_hints,
+            quick_only=quick_existing,
         )
         pending = {}
         for g in photo_groups:
@@ -2053,7 +2136,7 @@ def transfer(doc, mode, move, s, receipt, authorize, timeout=480):
         for f in files:
             removable(v, f)
     s.call("lock")
-    makeplan(doc, groups, s, allow_hints=False, fresh_reads=move)
+    makeplan(doc, groups, s, allow_hints=False, fresh_reads=move, quick_existing=(not move))
     copies = [f for f in files if not f["exists"]]
     require(
         len(copies) == len({f["dest"].casefold() for f in copies}), "Two new files share a destination"
@@ -2252,9 +2335,37 @@ def transfer(doc, mode, move, s, receipt, authorize, timeout=480):
                     path=first["dest"].rsplit("/", 1)[0] + "/",
                     fraction=verified_so_far / len(files),
                 )
-                need_verify = [f for f in batch if not f.get("_verified_entry")]
+                quick_skip = [f for f in batch if not move and f["exists"] and not f.get("hash")]
+                full_batch = [f for f in batch if f not in quick_skip]
+                need_verify = [f for f in full_batch if not f.get("_verified_entry")]
                 hmap = s.call("hash_many", [f["dest"] for f in need_verify], True) if need_verify else {}
+                qmap_skip = {}
+                if quick_skip:
+                    q_paths = [f["dest"] for f in quick_skip]
+                    for qi in range(0, len(q_paths), 64):
+                        qmap_skip.update(s.call("quick_many", q_paths[qi : qi + 64]))
                 for f in batch:
+                    if f in quick_skip:
+                        entry = qmap_skip.get(f["dest"])
+                        require(
+                            entry is not None and f.get("quick") and entry[0] == f["quick"] and entry[1][2] == f["sig"][2],
+                            "Final quick check mismatch: " + display(f),
+                        )
+                        _, meta = entry
+                        checked.append([f["dest"], meta])
+                        verified_so_far += 1
+                        record(
+                            log,
+                            sync=(verified_so_far % 16 == 0 or verified_so_far == len(files)),
+                            skipped_existing=f["rel"],
+                            path=f["dest"],
+                            quick=f["quick"],
+                            existing=True,
+                            source="quick",
+                            vol=v.get("uuid", ""),
+                            sig=f["sig"],
+                        )
+                        continue
                     entry = f.pop("_verified_entry", None) or hmap.get(f["dest"])
                     require(entry is not None, "Missing verified file: " + display(f))
                     h, meta = entry

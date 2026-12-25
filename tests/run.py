@@ -782,18 +782,127 @@ class Tests(unittest.TestCase):
             self.assertTrue(photo["exists"])
             self.assertTrue(photo.get("fromReceipt"))
             self.assertTrue(photo["dest"].endswith("/photo.jpg"))
-            # Copy transfer MUST NOT trust receipt hints (Astra C1): full card read is required.
-            read_calls = []
+            # Copy skips full readfile() on already-existing files using the 192 KB quick check
+            # and writes skipped_existing (source=quick) instead of a fake verified SHA-256.
+            copy_reads = []
             real_readfile = e.readfile
 
             def spy_readfile(*args, **kwargs):
-                read_calls.append(args[1]["rel"])
+                copy_reads.append(args[1]["rel"])
                 return real_readfile(*args, **kwargs)
 
             receipt_file2 = receipt_dir / "2026-12-25_000001_abcdef2.jsonl"
             with patch.object(e, "readfile", side_effect=spy_readfile), self.sorter() as s:
                 e.transfer(doc2, "photo", False, s, receipt_file2, lambda: None, timeout=0)
-            self.assertIn(photo["rel"], read_calls)
+            self.assertNotIn(photo["rel"], copy_reads)
+            rows2 = [json.loads(ln) for ln in receipt_file2.read_text().splitlines()]
+            skip_rows = [r for r in rows2 if r.get("skipped_existing") == photo["rel"]]
+            self.assertEqual(len(skip_rows), 1)
+            self.assertEqual(skip_rows[0]["source"], "quick")
+
+            # Move MUST perform a fresh full card read and write a full verified SHA-256 before removal.
+            move_reads = []
+
+            def spy_move_read(*args, **kwargs):
+                move_reads.append(args[1]["rel"])
+                return real_readfile(*args, **kwargs)
+
+            receipt_file3 = receipt_dir / "2026-12-25_000002_abcdef3.jsonl"
+            with patch.object(e, "readfile", side_effect=spy_move_read), self.sorter() as s:
+                e.transfer(doc2, "photo", True, s, receipt_file3, lambda: None, timeout=0)
+            self.assertIn(photo["rel"], move_reads)
+            rows3 = [json.loads(ln) for ln in receipt_file3.read_text().splitlines()]
+            ver_rows = [r for r in rows3 if r.get("verified") == photo["rel"]]
+            self.assertEqual(len(ver_rows), 1)
+            self.assertEqual(ver_rows[0]["source"], "card-full")
+
+    def test_scan_and_copy_skip_full_video_read_while_move_verifies(self):
+        # Grow the valid MP4 by embedding a valid MP4 'free' padding atom so ExifTool parses it cleanly.
+        pad_len = 512 * 1024
+        free_atom = pad_len.to_bytes(4, "big") + b"free" + (b"\x00" * (pad_len - 8))
+        self.clip.write_bytes(self.clip.read_bytes() + free_atom)
+        self.vid.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(self.clip, self.vid / self.clip.name)
+        shutil.copy2(self.xml, self.vid / self.xml.name)
+        shutil.copy2(self.thumb, self.vid / self.thumb.name)
+
+        real_readfile = e.readfile
+        scan_reads = []
+
+        def spy_scan(*args, **kwargs):
+            scan_reads.append(args[1]["rel"])
+            return real_readfile(*args, **kwargs)
+
+        with patch.object(e, "readfile", side_effect=spy_scan):
+            doc = e.scan(self.v)
+        self.assertNotIn(str(self.clip.relative_to(self.vol)), scan_reads)
+        vid_entry = next(g for g in doc["groups"] if g["kind"] == "video")["files"][0]
+        self.assertTrue(vid_entry["exists"])
+
+        copy_reads = []
+
+        def spy_copy(*args, **kwargs):
+            copy_reads.append(args[1]["rel"])
+            return real_readfile(*args, **kwargs)
+
+        with patch.object(e, "readfile", side_effect=spy_copy), self.sorter() as s:
+            r_copy = self.base / "copy_vid_receipt.jsonl"
+            e.transfer(doc, "video", False, s, r_copy, lambda: None, timeout=0)
+        self.assertNotIn(str(self.clip.relative_to(self.vol)), copy_reads)
+        self.assertTrue(self.clip.exists())
+        skip_rows = [json.loads(ln) for ln in r_copy.read_text().splitlines() if "skipped_existing" in ln]
+        self.assertTrue(any(r["skipped_existing"] == str(self.clip.relative_to(self.vol)) for r in skip_rows))
+
+        move_reads = []
+
+        def spy_move(*args, **kwargs):
+            move_reads.append(args[1]["rel"])
+            return real_readfile(*args, **kwargs)
+
+        with patch.object(e, "readfile", side_effect=spy_move), self.sorter() as s:
+            r_move = self.base / "move_vid_receipt.jsonl"
+            e.transfer(doc, "video", True, s, r_move, lambda: None, timeout=0)
+        self.assertIn(str(self.clip.relative_to(self.vol)), move_reads)
+        self.assertFalse(self.clip.exists())
+
+    def test_tiered_cold_index_dedupe_and_verify(self):
+        cold = self.base / "cold"
+        cold_photo_dir = cold / "sorted/2026-12-01/jpg"
+        cold_vid_dir = cold / "sorted/2026-12-01/video"
+        cold_photo_dir.mkdir(parents=True)
+        cold_vid_dir.mkdir(parents=True)
+        shutil.copy2(self.photo, cold_photo_dir / self.photo.name)
+        shutil.copy2(self.clip, cold_vid_dir / self.clip.name)
+        shutil.copy2(self.xml, cold_vid_dir / self.xml.name)
+        shutil.copy2(self.thumb, cold_vid_dir / self.thumb.name)
+
+        panel_dir = self.remote / ".panel"
+        panel_dir.mkdir(exist_ok=True)
+        cold_idx = {}
+        for f in (
+            cold_photo_dir / self.photo.name,
+            cold_vid_dir / self.clip.name,
+            cold_vid_dir / self.xml.name,
+            cold_vid_dir / self.thumb.name,
+        ):
+            st = f.stat()
+            rel = str(f.relative_to(cold / "sorted"))
+            cold_idx[rel] = [st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+        (panel_dir / "cold-index.json").write_text(json.dumps(cold_idx))
+
+        with patch.dict(os.environ, {"MC_COLD_ROOT": str(cold)}):
+            doc = e.scan(self.v)
+            photo_f = next(g for g in doc["groups"] if g["kind"] == "photo")["files"][0]
+            vid_f = next(g for g in doc["groups"] if g["kind"] == "video")["files"][0]
+            self.assertTrue(photo_f["exists"])
+            self.assertEqual(photo_f["dest"], "sorted/2026-12-01/jpg/" + self.photo.name)
+            self.assertTrue(vid_f["exists"])
+            self.assertEqual(vid_f["dest"], "sorted/2026-12-01/video/" + self.clip.name)
+            # Full Move verifies cold-array files via SHA-256 and removes card originals.
+            res = self.runjob(doc, "both", True)
+            self.assertEqual(res["existing"], 4)
+            self.assertEqual(res["new"], 0)
+            self.assertEqual(res["removed"], 4)
 
     def test_quick_accumulator_parity(self):
         import hashlib, random
