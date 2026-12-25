@@ -15,6 +15,7 @@ struct Preferences: Equatable {
     var cameraOnly = false
     var copyOnly = false
     var confirmMove = false
+    var recheckMove = true
     var sortMinutes = 8
     var graph = true
     var eta = true
@@ -54,6 +55,7 @@ struct Preferences: Equatable {
         read("cameraOnly", &p.cameraOnly)
         read("copyOnly", &p.copyOnly)
         read("confirmMove", &p.confirmMove)
+        read("recheckMove", &p.recheckMove)
         read("sortMinutes", &p.sortMinutes)
         read("graph", &p.graph)
         read("eta", &p.eta)
@@ -84,7 +86,8 @@ struct Preferences: Equatable {
             "host": host, "port": port, "library": library, "inbox": inbox, "sorted": sorted,
             "clips": clips, "excluded": identifiers, "driveNames": driveNames, "media": media.rawValue,
             "scanAtLaunch": scanAtLaunch, "scanOnConnect": scanOnConnect, "cameraOnly": cameraOnly,
-            "copyOnly": copyOnly, "confirmMove": confirmMove, "sortMinutes": sortMinutes,
+            "copyOnly": copyOnly, "confirmMove": confirmMove, "recheckMove": recheckMove,
+            "sortMinutes": sortMinutes,
             "repairLibrary": repairLibrary,
             "checkReplacements": checkReplacements,
             "telegramDecisions": telegramDecisions,
@@ -99,7 +102,7 @@ struct Preferences: Equatable {
             "MC_HOST": host, "MC_PORT": port, "MC_LIBRARY": library, "MC_INBOX": inbox,
             "MC_SORTED": sorted, "MC_CLIPS": clips, "MC_EXCLUDED": identifiers,
             "MC_SORT_MINUTES": String(sortMinutes), "MC_CAMERA_ONLY": cameraOnly ? "1" : "0",
-            "MC_COPY_ONLY": copyOnly ? "1" : "0",
+            "MC_COPY_ONLY": copyOnly ? "1" : "0", "MC_RECHECK_MOVE": recheckMove ? "1" : "0",
         ]
     }
 

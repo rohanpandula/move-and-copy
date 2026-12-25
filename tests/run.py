@@ -713,6 +713,155 @@ class Tests(unittest.TestCase):
         self.assertGreater(sp["free"], 0)
         self.assertGreaterEqual(sp["total"], sp["free"])
 
+    def test_fast_photo_meta_tiff_and_jpeg(self):
+        import struct
+
+        # Build a minimal valid little-endian TIFF/ARW with IFD0 (Model + ExifIFD) & ExifIFD (DateTimeOriginal).
+        model_b = b"ILCE-7CR\x00"
+        date_b = b"2026:12:24 10:20:30\x00"
+        # Header (8) + IFD0 (2 + 2*12 + 4 = 30) -> ExifIFD at 38 (2 + 1*12 + 4 = 18) -> strings at 56
+        model_off = 56
+        date_off = 56 + len(model_b)
+        tiff = bytearray()
+        tiff += struct.pack("<2sHI", b"II", 42, 8)
+        tiff += struct.pack("<H", 2)
+        tiff += struct.pack("<HHII", 0x0110, 2, len(model_b), model_off)
+        tiff += struct.pack("<HHII", 0x8769, 4, 1, 38)
+        tiff += struct.pack("<I", 0)
+        tiff += struct.pack("<H", 1)
+        tiff += struct.pack("<HHII", 0x9003, 2, len(date_b), date_off)
+        tiff += struct.pack("<I", 0)
+        tiff += model_b + date_b
+        arw = self.vol / "DCIM/DSC00001.ARW"
+        arw.write_bytes(bytes(tiff))
+        parsed = e.fast_photo_meta(arw)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(e.field(parsed, "Model"), "ILCE-7CR")
+        self.assertEqual(e.date_for(parsed, "photo"), "2026-12-24")
+
+        # Wrap same TIFF in JPEG APP1 Exif and verify fast_photo_meta skips ExifTool in inventory().
+        app1 = b"Exif\x00\x00" + bytes(tiff)
+        jpg_bytes = b"\xff\xd8\xff\xe1" + struct.pack(">H", len(app1) + 2) + app1 + b"\xff\xd9"
+        self.photo.write_bytes(jpg_bytes)
+        self.clip.unlink()
+        self.xml.unlink()
+        self.thumb.unlink()
+        with patch.object(e, "metadata", side_effect=AssertionError("ExifTool should not run")):
+            doc = e.inventory(self.v)
+        self.assertEqual(len(doc["groups"]), 2)
+        self.assertEqual(doc["model"], "ILCE-7CR")
+        self.assertTrue(all(g["day"] == "2026-12-24" for g in doc["groups"]))
+
+    def test_persistent_sqlite_cache_across_servers(self):
+        self.preexisting()
+        p = "sorted/2026-12-06/jpg/renamed.jpg"
+        with e.Server() as s1:
+            h1, st1 = s1.call("hash", p, False)
+        with e.Server() as s2:
+            h2, st2 = s2.call("hash", p, False)
+        self.assertEqual((h1, st1), (h2, st2))
+        # Mutating the file must invalidate the SQLite cache entry.
+        (self.jpg / "renamed.jpg").write_bytes(b"modified content")
+        with e.Server() as s3:
+            h3, _ = s3.call("hash", p, False)
+        self.assertNotEqual(h1, h3)
+
+    def test_receipt_shortcut_skips_card_read(self):
+        receipt_dir = self.base / "Library/Application Support/Move & Copy/Receipts"
+        receipt_dir.mkdir(parents=True, exist_ok=True)
+        with patch.object(e.Path, "home", return_value=self.base):
+            doc = e.scan(self.v)
+            receipt_file = receipt_dir / "2026-12-25_000000_abcdef1.jsonl"
+            with self.sorter() as s:
+                res = e.transfer(doc, "photo", False, s, receipt_file, lambda: None, timeout=0)
+            self.assertEqual(res["new"], 1)
+            # Preview re-scan: receipt shortcut + Tower hash_many matches without calling readfile().
+            with patch.object(e, "readfile", side_effect=AssertionError("Unnecessary full card read")):
+                doc2 = e.scan(self.v)
+            photo = next(g for g in doc2["groups"] if g["kind"] == "photo")["files"][0]
+            self.assertTrue(photo["exists"])
+            self.assertTrue(photo.get("fromReceipt"))
+            self.assertTrue(photo["dest"].endswith("/photo.jpg"))
+            # Copy transfer MUST NOT trust receipt hints (Astra C1): full card read is required.
+            read_calls = []
+            real_readfile = e.readfile
+
+            def spy_readfile(*args, **kwargs):
+                read_calls.append(args[1]["rel"])
+                return real_readfile(*args, **kwargs)
+
+            receipt_file2 = receipt_dir / "2026-12-25_000001_abcdef2.jsonl"
+            with patch.object(e, "readfile", side_effect=spy_readfile), self.sorter() as s:
+                e.transfer(doc2, "photo", False, s, receipt_file2, lambda: None, timeout=0)
+            self.assertIn(photo["rel"], read_calls)
+
+    def test_quick_accumulator_parity(self):
+        import hashlib, random
+
+        rng = random.Random(42)
+        sizes = [0, 1, 65535, 65536, 65537, 196607, 196608, 196609, 300000]
+        splits = [1, 7, 4096, 65536, 100000]
+        for sz in sizes:
+            data = rng.randbytes(sz)
+            ref = hashlib.sha256(str(sz).encode("ascii") + b":")
+            if sz <= e.QUICK_CHUNK * 3:
+                ref.update(data)
+            else:
+                for off in (0, (sz - e.QUICK_CHUNK) // 2, sz - e.QUICK_CHUNK):
+                    ref.update(data[off : off + e.QUICK_CHUNK])
+            expected = ref.hexdigest()
+            for step in splits:
+                acc = e._QuickAccumulator(sz)
+                for i in range(0, sz, step):
+                    acc.update(data[i : i + step])
+                self.assertEqual(acc.hexdigest(), expected, f"sz={sz} step={step}")
+        # Incomplete feed must return empty digest.
+        acc = e._QuickAccumulator(100)
+        acc.update(b"x" * 50)
+        self.assertEqual(acc.hexdigest(), "")
+
+    def test_sqlite_cache_lock_safety_and_hex_validation(self):
+        import sqlite3
+
+        self.preexisting()
+        p = "sorted/2026-12-06/jpg/renamed.jpg"
+        with e.Server() as s1:
+            h1, st1 = s1.call("hash", p, False)
+        self.assertEqual(len(h1), 64)
+        # Verify OperationalError does NOT call _unlink_db_files and invalid hex is rejected.
+        lib_ns = {}
+        exec(Path(e.HERE / "library.py").read_text(), lib_ns)
+        uid = os.getuid()
+        lib_ns["_DB"] = None
+        lib_ns["_DB_FAILED"] = False
+        unlinked = []
+        orig_connect = sqlite3.connect
+
+        def locked_connect(*args, **kwargs):
+            raise sqlite3.OperationalError("database is locked")
+
+        with (
+            patch.dict(lib_ns, {"_unlink_db_files": lambda path: unlinked.append(path)}),
+            patch.object(sqlite3, "connect", side_effect=locked_connect),
+        ):
+            self.assertIsNone(lib_ns["_get_db"]())
+        self.assertEqual(unlinked, [])
+        self.assertFalse(lib_ns["_valid_hex64"]("not-a-hex-digest"))
+        self.assertTrue(lib_ns["_valid_hex64"]("a" * 64))
+        self.assertIs(sqlite3.connect, orig_connect)
+
+    def test_move_without_recheck(self):
+        self.preexisting()
+        phases = []
+        with (
+            patch.dict(os.environ, MC_RECHECK_MOVE="0"),
+            patch.object(e, "emit", side_effect=lambda **row: phases.append(row.get("phase"))),
+        ):
+            res = self.runjob(e.scan(self.v), "photo", move=True)
+        self.assertEqual(res["removed"], 1)
+        self.assertFalse(self.photo.exists())
+        self.assertNotIn("Rechecking originals", phases)
+
     def test_parallel_upload_batch(self):
         # Create 5 distinct clips (videos bypass photo sorter) so len(copies) >= 4 on real Server
         for i in range(5):

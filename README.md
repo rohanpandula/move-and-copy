@@ -2,7 +2,7 @@
 
 A macOS menu bar app that imports photos and videos from camera cards and external drives to your server over SSH. It checks what is already on the server, copies only what is missing, and verifies every file with SHA-256 before marking it complete.
 
-[**Download Move & Copy 1.7**](https://github.com/rohanpandula/move-and-copy/releases/download/v1.7/Move-and-Copy-1.7.dmg) · [Release notes](https://github.com/rohanpandula/move-and-copy/releases/tag/v1.7) · [SHA-256](https://github.com/rohanpandula/move-and-copy/releases/download/v1.7/Move-and-Copy-1.7.dmg.sha256)
+[**Download Move & Copy 1.8**](https://github.com/rohanpandula/move-and-copy/releases/download/v1.8/Move-and-Copy-1.8.dmg) · [Release notes](https://github.com/rohanpandula/move-and-copy/releases/tag/v1.8) · [SHA-256](https://github.com/rohanpandula/move-and-copy/releases/download/v1.8/Move-and-Copy-1.8.dmg.sha256)
 
 macOS 14+ · Apple silicon and Intel · Signed and notarized · Python and ExifTool bundled
 
@@ -81,7 +81,7 @@ Allow **Local Network** and **Removable Volumes** when macOS asks.
 ## Using Move & Copy
 
 1. **Connect a card, camera, or external drive.** Put cameras in USB mass storage mode. Move & Copy scans automatically by default and waits for you to confirm. Idle drives show used/total space and an inline eject button for eligible camera cards.
-2. **Review the selection.** Pick **Photos**, **Videos**, or **Both**. The panel shows server free space (and warns if space drops under 10 GB of headroom or if capture dates are in the future). Open **Review → Show files** to filter by **All**, **New**, or **On server**, check file sizes, or reveal source files in Finder. When everything already matches, the app flags the selection as verified and safe to format in camera.
+2. **Review the selection.** Pick **Photos**, **Videos**, or **Both**. The panel shows server free space (and warns if space drops under 10 GB of headroom or if capture dates are in the future). Open **Review → Show files** to filter by **All**, **New**, or **On server**, check file sizes, or reveal source files in Finder. When everything already appears to match, the app suggests running **Copy** (labeled **Verify**) to confirm.
 3. **Start the transfer.** Click **Copy** to keep originals. If every item already matches, the button reads **Verify**. To delete originals after verification, open the arrow beside the button and choose **Move**.
 4. **Follow progress.** The menu bar icon shows live percentage, pause, and error states. Inside the panel, a pipeline bar tracks **Copy → Sort → Verify → Cleanup** alongside file counts, sorter progress, remaining time, and a speed graph annotated with peak speed and whether the run is card-limited or network-limited.
 5. **Disconnect safely.** When complete, the panel reports total bytes copied, elapsed time, and an **Open Folder** shortcut when the server share is mounted locally. Single-volume removable camera cards with a `DCIM` folder eject automatically after a full import with no skipped files; partial imports stay mounted.
@@ -108,11 +108,12 @@ Right-click the menu bar icon for quick access to connected drives, **Recent Imp
 
 Scans and transfers are designed to keep your Mac and server busy without cutting corners on integrity.
 
-- Scans run over a single SSH session with a parallel pool of persistent ExifTool workers (`-fast` for photos, safe for CR3/HEIC/HEIF/HIF) and `os.scandir` indexing on the server.
-- Same-size collisions (common with RAW files) go through a 192 KB partial-hash pre-filter (start, middle, and end) simultaneously on your Mac and server to reject non-matches immediately. Any remaining candidates are verified with full SHA-256 across parallel server threads and cached for the session. Read-only checks skip `fsync`.
-- Uploads stream in double-buffered 4 MB chunks over SSH (`Compression=no`, hardware AES-GCM preferred), opening two concurrent SSH channels for batches of four or more files. The server hashes bytes on arrival, `fsync`s the temp file, and publishes atomically without overwriting existing files.
-- Photo sorting polls changed folders in `sorted/` (8-minute timeout by default) and fails right away if the sorter moves a file into `quarantine/`.
-- Before Move removes any original, Move & Copy verifies the full batch on the server (with `fsync` on Linux) while simultaneously re-reading originals from the card with `F_NOCACHE` to bypass macOS RAM cache. Each removal claims the file inside an exFAT-safe staging folder and rechecks the server copy before unlinking.
+- Hardware-accelerated SHA-256 runs directly through Apple CommonCrypto inside `MediaWorker` (5.7x faster single-thread hashing than Python's software `_sha2` fallback), keeping 10GbE and CFexpress transfers I/O-bound instead of CPU-bound.
+- Scans read TIFF, ARW, NEF, DNG, CR2, JPEG, and RAF headers directly in Python across 4 threads and fall back to a parallel pool of persistent ExifTool workers (`-fast`, safe for CR3/HEIC/HEIF/HIF) for everything else. Server discovery runs over a single SSH session with `os.scandir` indexing.
+- Same-size collisions go through a 192 KB partial-hash pre-filter (start, middle, and end) simultaneously on your Mac (4 threads) and server (8 threads), using O(N) indexed lookups instead of per-file sorting. Remaining candidates are verified with full SHA-256 and cached on the server in a per-library WAL-mode SQLite cache (private `0700` dir, 30-day TTL, lock-safe recovery, 64-hex validation). Re-inserting a previously verified card uses local receipts as a fast preview hint; both Copy and Move still run a fresh full card read before writing a verified receipt or deleting originals.
+- Uploads stream in double-buffered 4 MB chunks with `F_NOCACHE` on large files over SSH (`Compression=no`, hardware AES-GCM preferred). Byte-aware scheduling assigns largest files first across 2 to 4 parallel SSH channels on fast links. The server hashes bytes on arrival, `fsync`s the temp file, and publishes atomically without overwriting existing files.
+- Photo sorting uses exponential backoff polling (0.25 s up to 3 s) on changed folders in `sorted/`, snapshots pre-existing `quarantine/` entries before uploading to avoid false alarms, and verifies newly sorted files once with authoritative `sync=True` disk reads and `fsync` on Linux.
+- Before Move removes any original, Move & Copy verifies the full batch on the server (with `fsync` on Linux) while simultaneously re-reading originals from the card with `F_NOCACHE` and a 3-buffer read-ahead queue. An optional toggle under **Settings → Transfers** lets you skip only the second post-upload re-read on Move while keeping full upload and server SHA-256 verification. Each removal claims the file inside an exFAT-safe staging folder and rechecks the server copy before unlinking.
 
 Every transfer writes a JSON Lines receipt to `~/Library/Application Support/Move & Copy/Receipts/` containing filenames, paths, hashes, copied bytes, and elapsed time. Review receipts before sharing them.
 
@@ -141,7 +142,7 @@ Click the gear icon or press `⌘,`. **Save** applies changes across all pages; 
 | Server | SSH host, optional port, library path, and connection test. |
 | Folders | Photo inbox, sorted library, and video folder names with live path previews. |
 | Drives | Ignore connected drives by name or add a volume/partition UUID. Exclusions survive renames. Internal disks, disk images, and network shares are always skipped. |
-| Transfers | **Copy only**, Move confirmation prompt, sorter wait (1 to 120 minutes), MB/s or MiB/s, speed graph, ETA, and receipts folder. |
+| Transfers | **Copy only**, Move confirmation prompt, optional second-pass re-read on Move, sorter wait (1 to 120 minutes), MB/s or MiB/s, speed graph, ETA, and receipts folder. |
 
 <details>
 <summary>Transfer settings screenshot</summary>
