@@ -585,6 +585,170 @@ class Tests(unittest.TestCase):
         self.assertTrue(any(stat.S_ISREG(m) for m in recorded))
         self.assertTrue(any(stat.S_ISDIR(m) for m in recorded))
 
+    def test_read_only_hash_skips_fsync(self):
+        import library
+
+        self.preexisting()
+        recorded = []
+        from contextlib import chdir
+
+        with (
+            chdir(self.remote),
+            patch.object(library.sys, "platform", "linux"),
+            patch.object(library.os, "fsync", side_effect=lambda fd: recorded.append(fd)),
+        ):
+            library.check("sorted/2026-12-06/jpg/renamed.jpg", read=True, sync=False)
+        self.assertEqual(recorded, [])
+
+    def test_scan_uses_single_server_session(self):
+        real_server = e.Server
+        count = 0
+
+        def counting_server():
+            nonlocal count
+            count += 1
+            return real_server()
+
+        with patch.object(e, "Server", side_effect=counting_server):
+            doc = e.scan(self.v)
+        self.assertEqual(count, 1)
+        self.assertEqual(len(doc["groups"]), 2)
+
+    def test_size_collision_quick_filter(self):
+        orig = self.photo.read_bytes()
+        # Create several same-size non-matching JPEGs in sorted/2026-12-06/jpg
+        for i in range(4):
+            decoy = bytearray(orig)
+            decoy[len(decoy) // 2] ^= (i + 1)
+            (self.jpg / f"decoy_{i}.jpg").write_bytes(bytes(decoy))
+
+        calls = []
+        real_server = e.Server
+
+        class SpyServer(real_server):
+            def call(self, *args):
+                calls.append(args)
+                return super().call(*args)
+
+        with patch.object(e, "Server", SpyServer):
+            doc = e.scan(self.v)
+        photo = next(g for g in doc["groups"] if g["kind"] == "photo")["files"][0]
+        self.assertFalse(photo["exists"])
+        quick_calls = [c for c in calls if c[0] == "quick_many"]
+        hash_calls = [c for c in calls if c[0] == "hash_many"]
+        self.assertTrue(quick_calls)
+        self.assertEqual(hash_calls, [])
+
+    def test_index_since_skips_unchanged_dirs(self):
+        import library
+        from contextlib import chdir
+
+        self.preexisting()
+        sz = self.photo.stat().st_size
+        # Hot directory (<2s old) is always rescanned to prevent same-tick misses.
+        with chdir(self.remote):
+            hot_first = library.index_since([sz])
+            self.assertIn("sorted/2026-12-06/jpg/renamed.jpg", hot_first["matches"][str(sz)])
+            hot_second = library.index_since([sz], hot_first["mtimes"])
+            self.assertIn("sorted/2026-12-06/jpg/renamed.jpg", hot_second["matches"][str(sz)])
+            # Backdate directory mtime >2s to test cold-directory caching & invalidation.
+            old = time.time() - 10
+            os.utime(self.jpg, (old, old))
+            cold_first = library.index_since([sz])
+            self.assertIn("sorted/2026-12-06/jpg/renamed.jpg", cold_first["matches"][str(sz)])
+            cold_second = library.index_since([sz], cold_first["mtimes"])
+            self.assertEqual(cold_second["matches"], {})
+            added = self.jpg / "added.jpg"
+            added.write_bytes(self.photo.read_bytes())
+            cold_third = library.index_since([sz], cold_second["mtimes"])
+            self.assertIn("sorted/2026-12-06/jpg/added.jpg", cold_third["matches"][str(sz)])
+
+    def test_pause_sequential_upload(self):
+        # Verify pause triggers between files on a 3-file (<4) sequential copy.
+        doc = e.scan(self.v)
+        pauses = []
+        orig_wait = e.wait_for_resume
+
+        def spy_wait(meter, *args, **kwargs):
+            pauses.append(meter.file_index)
+            orig_wait(meter, *args, **kwargs)
+
+        with patch.object(e, "wait_for_resume", side_effect=spy_wait):
+            copied = self.runjob(doc, "video", move=False)
+        self.assertEqual(copied["new"], 3)
+        self.assertEqual(pauses, [1, 2, 3])
+
+    def test_case_mismatch_companion(self):
+        # Lowercase companion on server must not crash video planning or break photo checks.
+        self.preexisting()
+        (self.vid / "c0144m01.xml").write_bytes(self.xml.read_bytes())
+        doc = e.scan(self.v)
+        self.assertNotIn("videoError", doc)
+        self.assertNotIn("photoError", doc)
+        photo = next(g for g in doc["groups"] if g["kind"] == "photo")["files"][0]
+        self.assertTrue(photo["exists"])
+
+    def test_quarantine_fast_fail(self):
+        quarantine = self.remote / "quarantine"
+        quarantine.mkdir()
+        outer = self
+
+        class QuarantineSorter(e.Server):
+            def upload(self, v, f, p, tick):
+                h = super().upload(v, f, p, tick)
+                if p.startswith(e.INBOX + "/"):
+                    (outer.remote / p).rename(quarantine / Path(p).name)
+                return h
+
+        doc = e.scan(self.v)
+        t0 = time.monotonic()
+        with self.assertRaisesRegex(e.Problem, "quarantine"):
+            with QuarantineSorter() as s:
+                e.transfer(doc, "photo", False, s, self.base / "q_receipt", lambda: None, timeout=60)
+        self.assertLess(time.monotonic() - t0, 5.0)
+
+    def test_space_rpc(self):
+        with e.Server() as s:
+            sp = s.call("space")
+        self.assertGreater(sp["free"], 0)
+        self.assertGreaterEqual(sp["total"], sp["free"])
+
+    def test_parallel_upload_batch(self):
+        # Create 5 distinct clips (videos bypass photo sorter) so len(copies) >= 4 on real Server
+        for i in range(5):
+            clip = self.vol / f"PRIVATE/M4ROOT/CLIP/C020{i}.MP4"
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    f"color=blue:size=96x96:d=1",
+                    "-vf",
+                    f"drawbox=x={i * 4}:y=0:w=10:h=10:color=red:t=fill",
+                    "-c:v",
+                    "libx264",
+                    "-metadata",
+                    "creation_time=2026-12-07T01:00:00Z",
+                    str(clip),
+                ],
+                check=True,
+            )
+        doc = e.scan(self.v)
+        copied = self.runjob(doc, "video", move=False)
+        self.assertEqual(copied["new"], 8)  # 5 new clips + original clip + xml + thumb
+        self.assertEqual(copied["removed"], 0)
+        with open(copied["receipt"]) as r:
+            lines = [json.loads(line) for line in r]
+        self.assertTrue(lines[-1]["complete"])
+        self.assertEqual(sum(1 for l in lines if "uploaded" in l), 8)
+        moved = self.runjob(copied["doc"], "video", move=True)
+        self.assertEqual(moved["removed"], 8)
+        self.assertEqual(moved["new"], 0)
+        self.assertFalse(list(self.vol.rglob("MC-Recovery-*")))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

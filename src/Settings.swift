@@ -35,19 +35,29 @@ struct ExternalDrive: Identifiable {
 
     static func connected() -> [Self] {
         let urls =
-            FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: []) ?? []
-        return urls.compactMap { url in
-            guard url.deletingLastPathComponent().path == "/Volumes",
-                !url.lastPathComponent.hasPrefix("."),
-                (try? url.resourceValues(forKeys: [.volumeIsLocalKey]))?.volumeIsLocal == true,
-                let info = Agent.request(["identify", url.path], prefs: Preferences())?["vol"] as? J
-            else { return nil }
+            (FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: []) ?? [])
+            .filter { url in
+                url.deletingLastPathComponent().path == "/Volumes"
+                    && !url.lastPathComponent.hasPrefix(".")
+                    && (try? url.resourceValues(forKeys: [.volumeIsLocalKey]))?.volumeIsLocal == true
+                    && Agent.isExternalCandidate(url)
+            }
+        var found = [Self]()
+        let lock = NSLock()
+        DispatchQueue.concurrentPerform(iterations: urls.count) { idx in
+            let url = urls[idx]
+            guard let info = Agent.request(["identify", url.path], prefs: Preferences())?["vol"] as? J
+            else { return }
             func ids(_ key: String) -> Set<String> {
                 Set((info[key] as? [String] ?? []).compactMap { UUID(uuidString: $0)?.uuidString })
             }
-            return Self(
+            let drive = Self(
                 id: url.path, name: info.str("name"), block: ids("block"), related: ids("related"))
-        }.sorted { $0.name < $1.name }
+            lock.lock()
+            found.append(drive)
+            lock.unlock()
+        }
+        return found.sorted { $0.name < $1.name }
     }
     func setIgnored(_ value: Bool, in draft: inout Preferences) {
         if value {
@@ -63,6 +73,7 @@ struct ExternalDrive: Identifiable {
 struct SettingsView: View {
     @State var draft: Preferences
     @State var page: SettingsPage
+    var readOnly = false
     let finish: (Preferences?) -> Void
     @State private var presets = PresetOptions.load()
     @State private var originalPresets = PresetOptions.load()
@@ -75,6 +86,7 @@ struct SettingsView: View {
     @State private var newID = ""
     @State private var login = LoginItem.active
     @State private var originalLogin = LoginItem.active
+    @State private var pluginMode = LibraryLink.mode
 
     private static let support = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support")
@@ -120,12 +132,12 @@ struct SettingsView: View {
                         case .history, .health:
                             LibraryPane(prefs: Preferences.load(), history: page == .history)
                         case .laptop: LaptopPane(automatic: $draft.watchExports)
-                        case .general: general
-                        case .server: server
-                        case .folders: folders
-                        case .transfers: transfers
-                        case .drives: driveSettings
-                        case .lightroom: lightroom
+                        case .general: general.disabled(readOnly)
+                        case .server: server.disabled(readOnly)
+                        case .folders: folders.disabled(readOnly)
+                        case .transfers: transfers.disabled(readOnly)
+                        case .drives: driveSettings.disabled(readOnly)
+                        case .lightroom: lightroom.disabled(readOnly)
                         }
                     }.formStyle(.grouped).toggleStyle(.switch).id(page)
                 }
@@ -135,10 +147,15 @@ struct SettingsView: View {
                 if !error.isEmpty {
                     Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.red).font(.callout)
                         .fixedSize(horizontal: false, vertical: true)
+                } else if readOnly {
+                    Label("Transfer in progress — settings are read-only.", systemImage: "lock")
+                        .foregroundStyle(.secondary).font(.callout)
                 }
                 Spacer()
-                Button("Cancel") { finish(nil) }.keyboardShortcut(.cancelAction)
-                Button("Save") { save() }.keyboardShortcut(.defaultAction)
+                Button(readOnly ? "Close" : "Cancel") { finish(nil) }.keyboardShortcut(.cancelAction)
+                if !readOnly {
+                    Button("Save") { save() }.keyboardShortcut(.defaultAction)
+                }
             }.padding(.horizontal, 18).padding(.vertical, 13)
         }
         .frame(minWidth: 708, idealWidth: 740, minHeight: 495, idealHeight: 615)
@@ -463,15 +480,12 @@ struct SettingsView: View {
             }
         }
         Section("FTPDropbox plug-in") {
-            let file = Self.support.appendingPathComponent("Move & Copy/Lightroom/mode")
-            let mode = (try? String(contentsOf: file, encoding: .utf8))?.trimmingCharacters(
-                in: .whitespacesAndNewlines)
             LabeledContent(
                 "Automatic imports",
                 value: [
                     "paused": "Paused", "manual": "While Lightroom is open",
                     "auto": "Including background launches",
-                ][mode ?? ""] ?? "Check Lightroom")
+                ][pluginMode] ?? "Check Lightroom")
             Text(
                 "To pause all imports or change background launches, open Lightroom Classic and choose Library → Plug-in Extras → FTPDropbox Settings."
             )
@@ -481,6 +495,13 @@ struct SettingsView: View {
                 Button("Open Lightroom Classic") {
                     NSWorkspace.shared.openApplication(at: url, configuration: .init())
                 }
+            }
+        }.onAppear {
+            DispatchQueue.global(qos: .utility).async {
+                let file = Self.support.appendingPathComponent("Move & Copy/Lightroom/mode")
+                let mode = (try? String(contentsOf: file, encoding: .utf8))?.trimmingCharacters(
+                    in: .whitespacesAndNewlines) ?? ""
+                DispatchQueue.main.async { pluginMode = mode }
             }
         }
         Section("XMP") {

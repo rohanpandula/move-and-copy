@@ -133,18 +133,34 @@ struct ReceiptSummary: Identifiable {
     let id: URL
     var header: J = [:]
     var complete = false
+    var bytes: Double = 0
+    var elapsed: Double = 0
     init(_ url: URL) {
         id = url
         guard let lines = try? String(contentsOf: url, encoding: .utf8).split(separator: "\n"),
             let first = lines.first, let last = lines.last
         else { return }
         header = (try? JSONSerialization.jsonObject(with: Data(first.utf8)) as? J) ?? [:]
-        complete =
-            (try? JSONSerialization.jsonObject(with: Data(last.utf8)) as? J)?.flag("complete") == true
+        if let tail = try? JSONSerialization.jsonObject(with: Data(last.utf8)) as? J {
+            complete = tail.flag("complete")
+            bytes = tail.num("bytes")
+            elapsed = tail.num("elapsed")
+        }
     }
-    var title: String { header.str("model").isEmpty ? header.str("device") : header.str("model") }
+    var title: String {
+        let model = header.str("model")
+        return model.isEmpty ? header.str("device") : prettyCamera(model)
+    }
     var date: String {
         String(id.lastPathComponent.prefix(17)).replacingOccurrences(of: "_", with: " ")
+    }
+    var summaryLine: String {
+        guard complete else { return date + " · Incomplete" }
+        var parts = [date, "\(Int(header.num("count"))) files"]
+        if bytes > 0 { parts.append(amount(bytes)) }
+        if elapsed > 0 { parts.append(formatDuration(elapsed)) }
+        if bytes == 0 && elapsed == 0 { parts[1] += " verified" }
+        return parts.joined(separator: " · ")
     }
 }
 
@@ -261,9 +277,7 @@ struct LibraryPane: View {
                         line(
                             item.complete ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
                             item.title + " · " + item.header.str("operation"),
-                            item.date + " · "
-                                + (item.complete
-                                    ? "\(Int(item.header.num("count"))) files verified" : "Incomplete"),
+                            item.summaryLine,
                             !item.complete)
                         Spacer()
                         Button("View Receipt") { NSWorkspace.shared.activateFileViewerSelecting([item.id]) }

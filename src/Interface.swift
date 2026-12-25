@@ -1,6 +1,11 @@
 import AppKit
 import SwiftUI
 
+private struct PanelHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
 struct Panel: View {
     @ObservedObject var m: Agent
     @State var expanded = false
@@ -11,6 +16,8 @@ struct Panel: View {
     }
     @State var held = false
     @State var confirm = false
+    @State var fileFilter = 0
+    @State private var lastHeight: CGFloat = 0
     func icon(_ symbol: String, _ hint: String, _ f: @escaping () -> Void) -> some View {
         Button(action: f) {
             Image(systemName: symbol).font(.system(size: 15, weight: .medium)).foregroundStyle(muted)
@@ -68,17 +75,37 @@ struct Panel: View {
                 ).note()
             } else {
                 ForEach(m.devices.keys.sorted(), id: \.self) { k in
-                    Button {
-                        if let v = m.devices[k] { m.review(v) }
-                    } label: {
-                        HStack {
-                            glyph("externaldrive")
-                            Text(m.devices[k]?.str("name") ?? k)
-                            Spacer()
-                            Text(m.reviews[k] == nil ? "Scan" : "Review").foregroundStyle(blue)
-                        }
-                        .frame(height: 30).contentShape(Rectangle())
-                    }.buttonStyle(.plain).insetBox()
+                    if let v = m.devices[k] {
+                        HStack(spacing: 8) {
+                            Button {
+                                m.review(v)
+                            } label: {
+                                HStack {
+                                    glyph(v.flag("card") ? "sdcard" : "externaldrive")
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(v.str("name")).lineLimit(1).truncationMode(.middle)
+                                        if let cap = m.capacities[k], !cap.isEmpty {
+                                            Text(cap + (v.flag("card") ? " · Card" : "")).font(.system(size: 11))
+                                                .foregroundStyle(muted)
+                                        }
+                                    }
+                                    Spacer()
+                                    Text(m.reviews[k] == nil ? "Scan" : "Review").foregroundStyle(blue)
+                                }
+                                .frame(minHeight: 32).contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                            if v.flag("card") {
+                                Button {
+                                    m.ejectDevice(v)
+                                } label: {
+                                    Image(systemName: "eject.fill").font(.system(size: 11)).foregroundStyle(muted)
+                                        .frame(width: 24, height: 24)
+                                        .background(Color.primary.opacity(0.06), in: Circle())
+                                }.buttonStyle(.plain).help("Eject \(v.str("name"))")
+                                    .accessibilityLabel("Eject \(v.str("name"))")
+                            }
+                        }.insetBox()
+                    }
                 }
             }
             Divider()
@@ -183,13 +210,46 @@ struct Panel: View {
                 }.foregroundStyle(blue).frame(height: 29).contentShape(Rectangle())
             }.buttonStyle(.plain)
             if expanded {
+                let filtered = m.chosen.filter { g in
+                    let hasNew = g.files.contains { !$0.flag("exists") }
+                    if fileFilter == 1 { return hasNew }
+                    if fileFilter == 2 { return !hasNew }
+                    return true
+                }
+                Picker("Filter", selection: $fileFilter) {
+                    Text("All (\(m.chosen.count))").tag(0)
+                    Text("New (\(m.copyCount))").tag(1)
+                    Text("On server (\(m.chosen.count - m.copyCount))").tag(2)
+                }.pickerStyle(.segmented).labelsHidden().controlSize(.small).padding(.bottom, 6)
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 8) {
-                        ForEach(Array(m.chosen.enumerated()), id: \.offset) { _, g in
+                        ForEach(Array(filtered.enumerated()), id: \.offset) { _, g in
+                            let groupBytes = g.files.reduce(0.0) {
+                                $0 + (($1["sig"] as? [NSNumber])?[2].doubleValue ?? 0)
+                            }
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(g.files.first?.str("rel") ?? "").font(
-                                    .system(size: 12, weight: .semibold)
-                                ).textSelection(.enabled)
+                                HStack(spacing: 6) {
+                                    Text(g.files.first?.str("rel") ?? "").font(
+                                        .system(size: 12, weight: .semibold)
+                                    ).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                                    Spacer()
+                                    if groupBytes > 0 {
+                                        Text(amount(groupBytes)).font(.system(size: 11, design: .monospaced))
+                                            .foregroundStyle(muted)
+                                    }
+                                    if let rel = g.files.first?.str("rel"), !rel.isEmpty,
+                                        !m.volume.str("path").isEmpty
+                                    {
+                                        Button {
+                                            let url = URL(fileURLWithPath: m.volume.str("path"))
+                                                .appendingPathComponent(rel)
+                                            NSWorkspace.shared.activateFileViewerSelecting([url])
+                                        } label: {
+                                            Image(systemName: "magnifyingglass").font(.system(size: 10))
+                                                .foregroundStyle(muted)
+                                        }.buttonStyle(.plain).help("Reveal in Finder")
+                                    }
+                                }
                                 Text(
                                     "→ " + folder(g) + "/"
                                 )
@@ -212,7 +272,7 @@ struct Panel: View {
                             }
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading)
-                }.frame(height: 125)
+                }.frame(height: 165)
             }
         }.insetBox()
     }
@@ -344,17 +404,17 @@ struct Panel: View {
                         if m.selected.photosOn && !m.pics.isEmpty && m.linked {
                             Divider()
                             HStack(spacing: 9) {
-                                if let url = LibraryLink.appURL {
-                                    Image(nsImage: NSWorkspace.shared.icon(forFile: url.path)).resizable()
+                                if let icon = Agent.lightroomIcon {
+                                    Image(nsImage: icon).resizable()
                                         .frame(
                                             width: 30, height: 30)
                                 }
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("Prepare in Lightroom Classic")
                                     Text(
-                                        LibraryLink.active
+                                        m.lightroomActive
                                             ? (m.prepare
-                                                ? "\(PresetOptions.load().width) px previews"
+                                                ? "\(m.previewWidth) px previews"
                                                 : "Skip newly copied photos")
                                             : "Paused in Lightroom"
                                     ).note()
@@ -363,7 +423,7 @@ struct Panel: View {
                                 Toggle("Prepare in Lightroom Classic", isOn: $m.prepare).labelsHidden()
                                     .toggleStyle(
                                         .switch
-                                    ).disabled(!LibraryLink.active)
+                                    ).disabled(!m.lightroomActive)
                             }
                         }
                     }
@@ -388,6 +448,29 @@ struct Panel: View {
             }
             if !m.pending.isEmpty { Text("\(m.pending.count) more connected volumes waiting.").note() }
             if m.available {
+                if m.outOfServerSpace {
+                    Label(
+                        "Needs \(amount(m.newBytes)) — only \(amount(m.serverFreeBytes)) free on \(m.prefs.serverName).",
+                        systemImage: "exclamationmark.triangle.fill"
+                    ).font(.system(size: 12)).foregroundStyle(.red)
+                } else if m.lowServerSpace {
+                    Label(
+                        "Low space on \(m.prefs.serverName): \(amount(m.serverFreeBytes)) free for \(amount(m.newBytes)) new.",
+                        systemImage: "exclamationmark.triangle"
+                    ).font(.system(size: 12)).foregroundStyle(.orange)
+                }
+                if m.hasFutureDate {
+                    Label(
+                        "Some capture dates are in the future — check your camera clock.",
+                        systemImage: "clock.badge.exclamationmark"
+                    ).font(.system(size: 12)).foregroundStyle(.orange)
+                }
+                if m.copyCount == 0 && !m.chosen.isEmpty {
+                    Label(
+                        "All selected items verified on \(m.prefs.serverName) — safe to format in camera.",
+                        systemImage: "checkmark.seal.fill"
+                    ).font(.system(size: 12)).foregroundStyle(green)
+                }
                 Text(
                     "Copy keeps your originals."
                         + (m.prefs.copyOnly || !m.volume.flag("writable")
@@ -412,6 +495,39 @@ struct Panel: View {
             }
         }
     }
+    func pipelineStepIndex(_ phase: String) -> Int {
+        if phase.hasPrefix("Copying") || phase == "Paused" || phase.hasPrefix("Checking") { return 0 }
+        if phase.hasPrefix("Waiting for photo sorting") { return 1 }
+        if phase.hasPrefix("Verifying") || phase == "Rechecking originals" { return 2 }
+        if phase.hasPrefix("Removing") { return 3 }
+        return 0
+    }
+    @ViewBuilder func pipelineBar(_ phase: String) -> some View {
+        let showSort = m.selected.photosOn && !m.pics.isEmpty
+        let steps: [(Int, String)] =
+            [(0, "Copy")] + (showSort ? [(1, "Sort")] : []) + [(2, "Verify")]
+            + (m.moving ? [(3, "Cleanup")] : [])
+        let current = pipelineStepIndex(phase)
+        HStack(spacing: 4) {
+            ForEach(Array(steps.enumerated()), id: \.offset) { idx, item in
+                let done = item.0 < current
+                let active = item.0 == current
+                HStack(spacing: 4) {
+                    Image(
+                        systemName: done
+                            ? "checkmark.circle.fill" : active ? "circle.inset.filled" : "circle"
+                    ).font(.system(size: 10))
+                        .foregroundStyle(done ? green : active ? blue : muted.opacity(0.6))
+                    Text(item.1).font(.system(size: 11, weight: active ? .semibold : .regular))
+                        .foregroundStyle(done ? green : active ? ink : muted)
+                }
+                if idx < steps.count - 1 {
+                    Rectangle().fill(done ? green.opacity(0.5) : Color.primary.opacity(0.12))
+                        .frame(height: 1)
+                }
+            }
+        }
+    }
     var running: some View {
         let row = m.status
         let phase = row.str("phase")
@@ -419,6 +535,8 @@ struct Panel: View {
         let speed =
             phase == "Copying" && row.num("speed") == 0 ? (m.progress.last ?? 0) : row.num("speed")
         let eta = Int(row.num("eta"))
+        let unitDiv: Double = m.prefs.binary ? 1_048_576 : 1e6
+        let unitLabel = m.prefs.binary ? "MiB/s" : "MB/s"
         return VStack(alignment: .leading, spacing: 15) {
             HStack(spacing: 12) {
                 CardArt(size: 42)
@@ -440,18 +558,26 @@ struct Panel: View {
                     icon("minus", "Hide") { m.onHide() }
                 }
             }
+            if m.screen == .transfer { pipelineBar(phase) }
             if m.pauseRequested && phase == "Copying" { Text("Pausing after this file…").note() }
             if phase == "Copying" || phase == "Rechecking originals" {
                 VStack(spacing: 6) {
                     HStack(alignment: .firstTextBaseline) {
                         Text(
                             speed > 0
-                                ? String(format: "%.1f", speed / (m.prefs.binary ? 1_048_576 : 1e6)) : "—"
+                                ? String(format: "%.1f", speed / unitDiv) : "—"
                         )
                         .font(
                             .system(size: 26, weight: .semibold)
                         ).monospacedDigit()
-                        Text(m.prefs.binary ? "MiB/s" : "MB/s").foregroundStyle(muted)
+                        Text(unitLabel).foregroundStyle(muted)
+                        if phase == "Copying", !row.str("bottleneck").isEmpty {
+                            Text(row.str("bottleneck") == "card" ? "Card-limited" : "Network-limited")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(muted)
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(Color.primary.opacity(0.06), in: Capsule())
+                        }
                         Spacer()
                         if m.prefs.eta && eta > 0 {
                             Text(String(format: "%d:%02d left in this step", eta / 60, eta % 60)).note()
@@ -460,30 +586,56 @@ struct Panel: View {
                     }
                     if m.prefs.graph && phase == "Copying" && m.progress.count > 1 {
                         let samples = m.progress
-                        Canvas { ctx, size in
-                            let peak = samples.max() ?? 1
-                            var line = Path()
-                            for (i, n) in samples.enumerated() {
-                                let pt = CGPoint(
-                                    x: Double(i) * size.width / Double(samples.count - 1),
-                                    y: size.height * (1 - 0.94 * n / peak))
-                                if i == 0 { line.move(to: pt) } else { line.addLine(to: pt) }
-                            }
-                            ctx.stroke(line, with: .color(blue), lineWidth: 1.5)
-                            line.addLine(to: CGPoint(x: size.width, y: size.height))
-                            line.addLine(to: CGPoint(x: 0, y: size.height))
-                            line.closeSubpath()
-                            ctx.fill(line, with: .color(blue.opacity(0.1)))
-                        }.frame(height: 46)
+                        let peak = samples.max() ?? 1
+                        let avg = samples.reduce(0, +) / Double(samples.count)
+                        ZStack(alignment: .topTrailing) {
+                            Canvas { ctx, size in
+                                let avgY = size.height * (1 - 0.94 * avg / peak)
+                                var avgLine = Path()
+                                avgLine.move(to: CGPoint(x: 0, y: avgY))
+                                avgLine.addLine(to: CGPoint(x: size.width, y: avgY))
+                                ctx.stroke(
+                                    avgLine,
+                                    with: .color(Color.primary.opacity(0.18)),
+                                    style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                                var line = Path()
+                                for (i, n) in samples.enumerated() {
+                                    let pt = CGPoint(
+                                        x: Double(i) * size.width / Double(samples.count - 1),
+                                        y: size.height * (1 - 0.94 * n / peak))
+                                    if i == 0 { line.move(to: pt) } else { line.addLine(to: pt) }
+                                }
+                                ctx.stroke(line, with: .color(blue), lineWidth: 1.5)
+                                line.addLine(to: CGPoint(x: size.width, y: size.height))
+                                line.addLine(to: CGPoint(x: 0, y: size.height))
+                                line.closeSubpath()
+                                ctx.fill(line, with: .color(blue.opacity(0.1)))
+                            }.frame(height: 48)
+                            Text(String(format: "Peak %.0f %@", peak / unitDiv, unitLabel))
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(muted)
+                                .padding(.horizontal, 4).padding(.vertical, 1)
+                        }
                     }
                 }.padding(11).background(
                     Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 13))
             }
             if row["fraction"] != nil {
                 ProgressView(value: percent).progressViewStyle(.linear)
-                heading(
-                    row.num("total") > 0 ? amount(row.num("bytes")) + " of " + amount(row.num("total")) : "",
-                    String(format: "%.0f%%", percent * 100))
+                let leftLabel: String = {
+                    if row.num("total") > 0 {
+                        let base = amount(row.num("bytes")) + " of " + amount(row.num("total"))
+                        if row.num("fileCount") > 0 {
+                            return base + " · \(Int(row.num("fileIndex"))) of \(Int(row.num("fileCount")))"
+                        }
+                        return base
+                    }
+                    if row.num("sortTotal") > 0 {
+                        return "\(Int(row.num("sorted"))) of \(Int(row.num("sortTotal"))) sorted"
+                    }
+                    return ""
+                }()
+                heading(leftLabel, String(format: "%.0f%%", percent * 100))
             } else {
                 ProgressView().controlSize(.small)
             }
@@ -591,7 +743,14 @@ struct Panel: View {
                 heading("Verified on \(m.prefs.serverName)", quantity(Int(r.num("count")), "file"))
                 Text(
                     "\(Int(r.num("new"))) copied · \(Int(r.num("existing"))) already there · \(Int(r.num("removed"))) originals removed"
+                        + (r.num("elapsed") > 0
+                            ? " · " + (r.num("bytes") > 0 ? amount(r.num("bytes")) + " in " : "")
+                                + formatDuration(r.num("elapsed"))
+                            : "")
                 ).note()
+                if !m.moving && m.wholeCard {
+                    Text("All files verified — safe to format in camera once backed up.").note()
+                }
                 if m.linked {
                     let checked = Int(m.backup.num("verified"))
                     let total = Int(m.backup.num("count"))
@@ -618,20 +777,27 @@ struct Panel: View {
                     if !m.ready {
                         ProgressView(value: Double(ready), total: Double(max(1, total)))
                         Text(
-                            LibraryLink.mode == "paused"
+                            m.lightroomMode == "paused"
                                 ? "Imports are paused in Lightroom."
                                 : m.preview.num("blocked") > 0
                                     ? "Some matching files are outside the automatic import queue. Review them in Lightroom."
                                     : m.preview["error"] != nil
                                         ? "Couldn’t check previews. Check the share and catalog."
-                                        : LibraryLink.mode == "manual"
+                                        : m.lightroomMode == "manual"
                                             ? "Open Lightroom Classic to finish importing."
                                             : "Waiting for import and preview confirmation."
                         ).note()
                     }
                 }
                 if let folders = r["folders"] as? [String] {
-                    pathSummary(folders, label: "Saved to")
+                    HStack(alignment: .bottom) {
+                        pathSummary(folders, label: "Saved to")
+                        Spacer()
+                        if let first = folders.first, m.destinationFolderURL(first) != nil {
+                            Button("Open Folder") { _ = m.openDestinationFolder(first) }
+                                .controlSize(.small)
+                        }
+                    }
                     DisclosureGroup("Show folders") {
                         ForEach(folders, id: \.self) { folder in
                             Text(folder + "/").note().textSelection(.enabled)
@@ -683,13 +849,26 @@ struct Panel: View {
             case .done, .error: finish
             }
         }.font(.system(size: 13)).foregroundStyle(ink).padding(19).frame(width: 426).background(
-            Color(nsColor: .windowBackgroundColor)
+            Color(nsColor: .windowBackgroundColor).opacity(0.45)
         )
+        .background(
+            GeometryReader { g in
+                Color.clear.preference(key: PanelHeightKey.self, value: g.size.height)
+            }
+        )
+        .onPreferenceChange(PanelHeightKey.self) { h in
+            let rounded = ceil(h)
+            if abs(rounded - lastHeight) >= 1 {
+                lastHeight = rounded
+                m.onLayout()
+            }
+        }
         .onChange(of: m.screen) {
             reviewing = false
             details = false
             expanded = false
             held = false
+            fileFilter = 0
         }
     }
 }
