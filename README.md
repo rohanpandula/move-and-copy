@@ -2,7 +2,7 @@
 
 Import photos and videos from a camera, card or external drive to your own server from the macOS menu bar. Move & Copy shows what’s already there, copies only what’s missing and verifies the files on the server.
 
-[**Download Move & Copy 1.6 for Mac**](https://github.com/rohanpandula/move-and-copy/releases/download/v1.6/Move-and-Copy-1.6.dmg) · [Release notes](https://github.com/rohanpandula/move-and-copy/releases/tag/v1.6) · [SHA-256 checksum](https://github.com/rohanpandula/move-and-copy/releases/download/v1.6/Move-and-Copy-1.6.dmg.sha256)
+[**Download Move & Copy 1.7 for Mac**](https://github.com/rohanpandula/move-and-copy/releases/download/v1.7/Move-and-Copy-1.7.dmg) · [Release notes](https://github.com/rohanpandula/move-and-copy/releases/tag/v1.7) · [SHA-256 checksum](https://github.com/rohanpandula/move-and-copy/releases/download/v1.7/Move-and-Copy-1.7.dmg.sha256)
 
 **macOS 14+ · Apple silicon and Intel · Signed and notarized**
 
