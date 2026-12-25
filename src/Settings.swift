@@ -337,6 +337,8 @@ struct SettingsView: View {
         Section {
             Toggle("Copy only", isOn: $draft.copyOnly)
             Toggle("Ask again before Move", isOn: $draft.confirmMove).disabled(draft.copyOnly)
+            Toggle("Re-read originals before deleting on Move", isOn: $draft.recheckMove).disabled(
+                draft.copyOnly)
             Stepper(
                 "Wait for photo sorting up to \(draft.sortMinutes) min", value: $draft.sortMinutes,
                 in: 1...120)
@@ -344,7 +346,7 @@ struct SettingsView: View {
             Text("Originals")
         } footer: {
             Text(
-                "Copy only hides Move. Move removes selected originals, including duplicates, after the whole batch passes SHA-256 verification. A sorter timeout keeps originals in place."
+                "Copy only hides Move. Move removes selected originals, including duplicates, after the whole batch passes SHA-256 verification. Turning off re-read skips only the second card read while keeping upload and server SHA-256 verification. A sorter timeout keeps originals in place."
             )
         }
         Section("Progress") {

@@ -467,7 +467,7 @@ struct Panel: View {
                 }
                 if m.copyCount == 0 && !m.chosen.isEmpty {
                     Label(
-                        "All selected items verified on \(m.prefs.serverName) — safe to format in camera.",
+                        "All selected items appear to be on \(m.prefs.serverName) — run Copy to verify.",
                         systemImage: "checkmark.seal.fill"
                     ).font(.system(size: 12)).foregroundStyle(green)
                 }

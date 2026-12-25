@@ -9,6 +9,10 @@ import hashlib
 import json
 import os
 import re
+try:
+    import sqlite3
+except ImportError:
+    sqlite3 = None
 import stat
 import sys
 import threading
@@ -22,10 +26,281 @@ QUICK_CHUNK = 65536
 HASH_WORKERS = min(4, os.cpu_count() or 4)
 QUICK_WORKERS = min(8, os.cpu_count() or 4)
 HOT_DIR_NS = 2_000_000_000
+CACHE_SCHEMA = 2
+CACHE_TTL_SEC = 30 * 86400
+CACHE_MAX_ROWS = 250_000
 
 _CACHE_LOCK = threading.Lock()
+_DB_LOCK = threading.Lock()
 _HASH_CACHE = {}
 _QUICK_CACHE = {}
+_PENDING = {}
+_DB = None
+_DB_FAILED = False
+
+
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _valid_hex64(val):
+    return isinstance(val, str) and bool(_HEX64.match(val))
+
+
+def _s64(v):
+    return v - (1 << 64) if v >= (1 << 63) else v
+
+
+def _db_key(key):
+    return tuple(_s64(int(x)) for x in key)
+
+
+def _unlink_db_files(db_path):
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        try:
+            os.unlink(db_path + suffix)
+        except OSError:
+            pass
+
+
+def _open_cache_dir(uid):
+    cache_dir = f"/tmp/move-copy-cache-{uid}"
+    try:
+        os.mkdir(cache_dir, 0o700)
+    except FileExistsError:
+        pass
+    st = os.lstat(cache_dir)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or (st.st_mode & 0o077) != 0:
+        return None
+    return cache_dir
+
+
+def _rebuild_corrupt_db(cache_dir, db_path):
+    lock_path = os.path.join(cache_dir, ".maint.lock")
+    lock_fd = None
+    try:
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _unlink_db_files(db_path)
+        return True
+    except OSError:
+        return False
+    finally:
+        if lock_fd is not None:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+
+
+def _get_db():
+    global _DB, _DB_FAILED
+    if _DB is not None or _DB_FAILED or sqlite3 is None:
+        return _DB
+    try:
+        uid = os.getuid()
+        cache_dir = _open_cache_dir(uid)
+        if cache_dir is None:
+            _DB_FAILED = True
+            return None
+        lib_id = hashlib.sha256(os.path.realpath(".").encode("utf-8", "surrogateescape")).hexdigest()[:12]
+        db_path = os.path.join(cache_dir, f"lib-{lib_id}.sqlite3")
+        for attempt in (0, 1):
+            conn = None
+            try:
+                if os.path.lexists(db_path):
+                    st = os.lstat(db_path)
+                    if (
+                        not stat.S_ISREG(st.st_mode)
+                        or st.st_uid != uid
+                        or (st.st_mode & 0o077) != 0
+                        or st.st_nlink != 1
+                    ):
+                        _DB_FAILED = True
+                        return None
+                else:
+                    try:
+                        fd = os.open(db_path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+                        os.close(fd)
+                    except FileExistsError:
+                        st = os.lstat(db_path)
+                        if (
+                            not stat.S_ISREG(st.st_mode)
+                            or st.st_uid != uid
+                            or (st.st_mode & 0o077) != 0
+                            or st.st_nlink != 1
+                        ):
+                            _DB_FAILED = True
+                            return None
+                conn = sqlite3.connect(db_path, timeout=0.25, check_same_thread=False, isolation_level=None)
+                conn.execute("PRAGMA busy_timeout=250")
+                ver = conn.execute("PRAGMA user_version").fetchone()[0]
+                if ver not in (0, CACHE_SCHEMA):
+                    raise sqlite3.DatabaseError("schema mismatch")
+                if ver == 0:
+                    tbl = conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name='hashes'"
+                    ).fetchone()
+                    if tbl is not None:
+                        raise sqlite3.DatabaseError("unversioned legacy schema")
+                qc = conn.execute("PRAGMA quick_check").fetchone()
+                if not qc or qc[0] != "ok":
+                    raise sqlite3.DatabaseError("corrupt cache")
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    """CREATE TABLE IF NOT EXISTS hashes (
+                        path BLOB PRIMARY KEY,
+                        dev INTEGER NOT NULL,
+                        ino INTEGER NOT NULL,
+                        size INTEGER NOT NULL,
+                        mtime_ns INTEGER NOT NULL,
+                        ctime_ns INTEGER NOT NULL,
+                        quick TEXT,
+                        sha256 TEXT,
+                        last_seen INTEGER NOT NULL
+                    )"""
+                )
+                conn.execute(f"PRAGMA user_version = {CACHE_SCHEMA}")
+                now = int(time.time())
+                conn.execute("DELETE FROM hashes WHERE last_seen < ?", (now - CACHE_TTL_SEC,))
+                cnt = conn.execute("SELECT COUNT(*) FROM hashes").fetchone()[0]
+                if cnt > CACHE_MAX_ROWS:
+                    conn.execute(
+                        "DELETE FROM hashes WHERE path IN ("
+                        "SELECT path FROM hashes ORDER BY last_seen ASC LIMIT ?)",
+                        (cnt - CACHE_MAX_ROWS,),
+                    )
+                conn.execute("COMMIT")
+                _DB = conn
+                return _DB
+            except sqlite3.OperationalError:
+                # Never unlink a live database on SQLITE_BUSY / lock contention; fall back cleanly.
+                if conn is not None:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                return None
+            except sqlite3.DatabaseError:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                if attempt == 0 and _rebuild_corrupt_db(cache_dir, db_path):
+                    continue
+                _DB_FAILED = True
+                _DB = None
+                return None
+            except Exception:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                _DB_FAILED = True
+                _DB = None
+                return None
+    except Exception:
+        _DB_FAILED = True
+        _DB = None
+    return _DB
+
+
+def _cache_get(p, key, kind):
+    mem = _QUICK_CACHE if kind == "quick" else _HASH_CACHE
+    with _CACHE_LOCK:
+        cached = mem.get(p)
+        if cached and cached[0] == key:
+            return cached[1]
+    with _DB_LOCK:
+        db = _get_db()
+        if db is None:
+            return None
+        try:
+            row = db.execute(
+                "SELECT quick, sha256 FROM hashes "
+                "WHERE path=? AND dev=? AND ino=? AND size=? AND mtime_ns=? AND ctime_ns=?",
+                (os.fsencode(p), *_db_key(key)),
+            ).fetchone()
+        except Exception:
+            return None
+    if not row:
+        return None
+    qval, hval = row
+    qok = qval if _valid_hex64(qval) else None
+    hok = hval if _valid_hex64(hval) else None
+    with _CACHE_LOCK:
+        if qok:
+            _QUICK_CACHE[p] = (key, qok)
+        if hok:
+            _HASH_CACHE[p] = (key, hok)
+    return qok if kind == "quick" else hok
+
+
+def _cache_put(p, key, quick=None, sha256=None, commit=True):
+    with _CACHE_LOCK:
+        if quick is not None:
+            _QUICK_CACHE[p] = (key, quick)
+        if sha256 is not None:
+            _HASH_CACHE[p] = (key, sha256)
+        prev = _PENDING.get(p)
+        if prev and prev[0] == key:
+            _PENDING[p] = (key, quick if quick is not None else prev[1], sha256 if sha256 is not None else prev[2])
+        else:
+            _PENDING[p] = (key, quick, sha256)
+    if commit:
+        _cache_commit()
+
+
+def _cache_commit():
+    with _CACHE_LOCK:
+        if not _PENDING:
+            return
+        batch = list(_PENDING.items())
+        _PENDING.clear()
+    now = int(time.time())
+    rows = [(os.fsencode(p), *_db_key(key), qval, hval, now) for p, (key, qval, hval) in batch]
+    with _DB_LOCK:
+        db = _get_db()
+        if db is None:
+            return
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            db.executemany(
+                """INSERT INTO hashes (path, dev, ino, size, mtime_ns, ctime_ns, quick, sha256, last_seen)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(path) DO UPDATE SET
+                    quick = CASE
+                        WHEN excluded.quick IS NOT NULL THEN excluded.quick
+                        WHEN hashes.dev=excluded.dev AND hashes.ino=excluded.ino
+                             AND hashes.size=excluded.size AND hashes.mtime_ns=excluded.mtime_ns
+                             AND hashes.ctime_ns=excluded.ctime_ns THEN hashes.quick
+                        ELSE NULL
+                    END,
+                    sha256 = CASE
+                        WHEN excluded.sha256 IS NOT NULL THEN excluded.sha256
+                        WHEN hashes.dev=excluded.dev AND hashes.ino=excluded.ino
+                             AND hashes.size=excluded.size AND hashes.mtime_ns=excluded.mtime_ns
+                             AND hashes.ctime_ns=excluded.ctime_ns THEN hashes.sha256
+                        ELSE NULL
+                    END,
+                    dev=excluded.dev, ino=excluded.ino, size=excluded.size,
+                    mtime_ns=excluded.mtime_ns, ctime_ns=excluded.ctime_ns,
+                    last_seen=excluded.last_seen""",
+                rows,
+            )
+            db.execute("COMMIT")
+        except Exception:
+            try:
+                db.execute("ROLLBACK")
+            except Exception:
+                pass
 
 
 def require(cond, msg):
@@ -92,15 +367,14 @@ def quick_digest_file(f, size):
     return h.hexdigest()
 
 
-def quick_check(p):
+def quick_check(p, commit=True):
     parent, name = checkpath(p)
     with folder(parent) as fd:
         s = fingerprint(os.stat(name, dir_fd=fd, follow_symlinks=False))
         key = tuple(s)
-        with _CACHE_LOCK:
-            cached = _QUICK_CACHE.get(p)
-        if cached and cached[0] == key:
-            return [cached[1], s]
+        cached = _cache_get(p, key, "quick")
+        if cached is not None:
+            return [cached, s]
         with os.fdopen(
             os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb"
         ) as f:
@@ -110,12 +384,11 @@ def quick_check(p):
         require(
             fingerprint(os.stat(name, dir_fd=fd, follow_symlinks=False)) == s, "Library file changed"
         )
-        with _CACHE_LOCK:
-            _QUICK_CACHE[p] = (key, digest)
+        _cache_put(p, key, quick=digest, commit=commit)
         return [digest, s]
 
 
-def check(p, read=True, sync=True):
+def check(p, read=True, sync=True, commit=True):
     parent, name = checkpath(p)
     with folder(parent) as fd:
         s = fingerprint(os.stat(name, dir_fd=fd, follow_symlinks=False))
@@ -123,10 +396,9 @@ def check(p, read=True, sync=True):
             return s
         key = tuple(s)
         if not sync:
-            with _CACHE_LOCK:
-                cached = _HASH_CACHE.get(p)
-            if cached and cached[0] == key:
-                return [cached[1], s]
+            cached = _cache_get(p, key, "sha256")
+            if cached is not None:
+                return [cached, s]
         with os.fdopen(
             os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb"
         ) as f:
@@ -139,8 +411,7 @@ def check(p, read=True, sync=True):
         require(
             fingerprint(os.stat(name, dir_fd=fd, follow_symlinks=False)) == s, "Library file changed"
         )
-        with _CACHE_LOCK:
-            _HASH_CACHE[p] = (key, digest)
+        _cache_put(p, key, sha256=digest, commit=commit)
         return [digest, s]
 
 
@@ -151,18 +422,20 @@ def quick_many(paths):
 
     def one(p):
         try:
-            return p, quick_check(p)
+            return p, quick_check(p, commit=False)
         except (FileNotFoundError, ValueError, OSError):
             return p, None
 
     if len(unique) == 1:
         p, val = one(unique[0])
+        _cache_commit()
         return {p: val} if val is not None else {}
     out = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(QUICK_WORKERS, len(unique))) as pool:
         for p, val in pool.map(one, unique):
             if val is not None:
                 out[p] = val
+    _cache_commit()
     return out
 
 
@@ -173,7 +446,7 @@ def hash_many(paths, sync=False):
 
     def one(p):
         try:
-            return p, check(p, True, sync)
+            return p, check(p, True, sync, commit=False)
         except (FileNotFoundError, ValueError, OSError):
             if sync:
                 raise
@@ -181,12 +454,14 @@ def hash_many(paths, sync=False):
 
     if len(unique) == 1:
         p, val = one(unique[0])
+        _cache_commit()
         return {p: val} if val is not None else {}
     out = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(HASH_WORKERS, len(unique))) as pool:
         for p, val in pool.map(one, unique):
             if val is not None:
                 out[p] = val
+    _cache_commit()
     return out
 
 
@@ -349,8 +624,8 @@ def store(p, size, stamp, stream):
                 if p.startswith(SORTED + "/"):
                     try:
                         s_after = fingerprint(os.stat(name, dir_fd=fd, follow_symlinks=False))
-                        with _CACHE_LOCK:
-                            _HASH_CACHE[p] = (tuple(s_after), expected)
+                        if s_after[:4] == s[:4]:
+                            _cache_put(p, tuple(s_after), sha256=expected, commit=True)
                     except OSError:
                         pass
                 return expected
@@ -367,55 +642,64 @@ def store(p, size, stamp, stream):
 def serve():
     os.umask(0o002)
     stream = sys.stdin.buffer
-    for line in stream:
-        try:
-            op, *args = json.loads(line)
-            if op == "index":
-                ans = index(args[0], args[1] if len(args) > 1 else None)
-            elif op == "index_since":
-                ans = index_since(args[0], args[1] if len(args) > 1 else None)
-            elif op == "hash":
-                ans = check(args[0], True, args[1] if len(args) > 1 else True)
-            elif op == "hash_many":
-                ans = hash_many(args[0], args[1] if len(args) > 1 else False)
-            elif op == "quick":
-                ans = quick_check(args[0])
-            elif op == "quick_many":
-                ans = quick_many(args[0])
-            elif op == "listdir":
-                ans = listdir(args[0])
-            elif op == "space":
-                ans = space()
-            elif op == "check":
-                for p, s in args[0]:
-                    require(check(p, False) == s, "File changed: " + p)
-                ans = True
-            elif op == "exists":
-                p = args[0]
-                parent, name = p.rsplit("/", 1)
-                leaf(name)
-                require(parent == INBOX or parent.startswith(SORTED + "/"), "Invalid folder")
+    try:
+        for line in stream:
+            try:
+                op, *args = json.loads(line)
+                if op == "index":
+                    ans = index(args[0], args[1] if len(args) > 1 else None)
+                elif op == "index_since":
+                    ans = index_since(args[0], args[1] if len(args) > 1 else None)
+                elif op == "hash":
+                    ans = check(args[0], True, args[1] if len(args) > 1 else True)
+                elif op == "hash_many":
+                    ans = hash_many(args[0], args[1] if len(args) > 1 else False)
+                elif op == "quick":
+                    ans = quick_check(args[0])
+                elif op == "quick_many":
+                    ans = quick_many(args[0])
+                elif op == "listdir":
+                    ans = listdir(args[0])
+                elif op == "space":
+                    ans = space()
+                elif op == "check":
+                    for p, s in args[0]:
+                        require(check(p, False) == s, "File changed: " + p)
+                    ans = True
+                elif op == "exists":
+                    p = args[0]
+                    parent, name = p.rsplit("/", 1)
+                    leaf(name)
+                    require(parent == INBOX or parent.startswith(SORTED + "/"), "Invalid folder")
+                    try:
+                        with folder(parent) as fd:
+                            ans = any(n.casefold() == name.casefold() for n in os.listdir(fd))
+                    except FileNotFoundError:
+                        ans = False
+                elif op == "store":
+                    ans = store(*args, stream)
+                elif op == "lock":
+                    lock = os.open(".", os.O_DIRECTORY | os.O_RDONLY)
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    ans = True
+                elif op == "ping":
+                    with folder(INBOX), folder(SORTED):
+                        pass
+                    ans = True
+                else:
+                    raise ValueError("Unknown library request")
+                send(ans)
+            except Exception as e:
+                send({"error": str(e) or type(e).__name__})
+                return
+    finally:
+        _cache_commit()
+        with _DB_LOCK:
+            if _DB is not None:
                 try:
-                    with folder(parent) as fd:
-                        ans = any(n.casefold() == name.casefold() for n in os.listdir(fd))
-                except FileNotFoundError:
-                    ans = False
-            elif op == "store":
-                ans = store(*args, stream)
-            elif op == "lock":
-                lock = os.open(".", os.O_DIRECTORY | os.O_RDONLY)
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                ans = True
-            elif op == "ping":
-                with folder(INBOX), folder(SORTED):
+                    _DB.close()
+                except Exception:
                     pass
-                ans = True
-            else:
-                raise ValueError("Unknown library request")
-            send(ans)
-        except Exception as e:
-            send({"error": str(e) or type(e).__name__})
-            return
 
 
 if __name__ == "__main__":

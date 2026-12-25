@@ -15,6 +15,7 @@ import select
 import shlex
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import threading
@@ -168,9 +169,17 @@ def parent(vol, f):
         os.close(fd)
 
 
+try:
+    import _mc_sha256
+
+    _sha256 = _mc_sha256.sha256
+except ImportError:
+    _sha256 = hashlib.sha256
+
+
 def quickread(vol, f):
     size = f["sig"][2]
-    h = hashlib.sha256(str(size).encode("ascii") + b":")
+    h = _sha256(str(size).encode("ascii") + b":")
     with parent(vol, f) as (fd, name):
         with os.fdopen(
             os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb"
@@ -191,8 +200,55 @@ def quickread(vol, f):
     return h.hexdigest()
 
 
-def readfile(vol, f, write=None, report=None, abort=None, nocache=False, stats=None):
-    h = hashlib.sha256()
+class _QuickAccumulator:
+    """Compute the exact 192 KB quick fingerprint from streamed chunks with zero extra I/O."""
+
+    def __init__(self, total):
+        self.total = total
+        self.pos = 0
+        if total <= QUICK_CHUNK * 3:
+            self.small = True
+            self.h = _sha256(str(total).encode("ascii") + b":")
+        else:
+            self.small = False
+            mid = (total - QUICK_CHUNK) // 2
+            self.ranges = ((0, QUICK_CHUNK), (mid, mid + QUICK_CHUNK), (total - QUICK_CHUNK, total))
+            self.parts = [bytearray(), bytearray(), bytearray()]
+
+    def update(self, buf):
+        n = len(buf)
+        if self.small:
+            self.h.update(buf)
+        else:
+            start = self.pos
+            end = start + n
+            for idx, (r_start, r_end) in enumerate(self.ranges):
+                lo = start if start > r_start else r_start
+                hi = end if end < r_end else r_end
+                if lo < hi:
+                    self.parts[idx].extend(buf[lo - start : hi - start])
+        self.pos += n
+
+    def hexdigest(self):
+        if self.pos != self.total:
+            return ""
+        if self.small:
+            return self.h.hexdigest()
+        h = _sha256(str(self.total).encode("ascii") + b":")
+        for part in self.parts:
+            if len(part) != QUICK_CHUNK:
+                return ""
+            h.update(part)
+        return h.hexdigest()
+
+
+_STATS_LOCK = threading.Lock()
+
+
+def readfile(vol, f, write=None, report=None, abort=None, nocache=False, stats=None, capture_quick=False):
+    h = _sha256()
+    total = f["sig"][2]
+    q_acc = _QuickAccumulator(total) if capture_quick and not f.get("quick") else None
     with parent(vol, f) as (fd, name):
         raw_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
         if nocache and sys.platform == "darwin":
@@ -202,8 +258,7 @@ def readfile(vol, f, write=None, report=None, abort=None, nocache=False, stats=N
                 pass
         with os.fdopen(raw_fd, "rb") as data:
             require(stamp(os.fstat(data.fileno())) == f["sig"], "Changed source")
-            total = f["sig"][2]
-            if write is not None and total > CHUNK:
+            if total > CHUNK:
                 q = queue.Queue(maxsize=3)
                 stop = threading.Event()
                 sentinel = object()
@@ -223,7 +278,8 @@ def readfile(vol, f, write=None, report=None, abort=None, nocache=False, stats=N
                                     break
                                 except queue.Full:
                                     if stats is not None:
-                                        stats["net_waits"] = stats.get("net_waits", 0) + 1
+                                        with _STATS_LOCK:
+                                            stats["net_waits"] = stats.get("net_waits", 0) + 1
                                     continue
                     except Exception as exc:
                         errors.append(exc)
@@ -247,12 +303,16 @@ def readfile(vol, f, write=None, report=None, abort=None, nocache=False, stats=N
                             item = q.get(timeout=0.05)
                         except queue.Empty:
                             if stats is not None:
-                                stats["card_waits"] = stats.get("card_waits", 0) + 1
+                                with _STATS_LOCK:
+                                    stats["card_waits"] = stats.get("card_waits", 0) + 1
                             continue
                         if item is sentinel:
                             break
                         h.update(item)
-                        write(item)
+                        if q_acc is not None:
+                            q_acc.update(item)
+                        if write is not None:
+                            write(item)
                         if report:
                             report(len(item))
                         consumed += len(item)
@@ -261,7 +321,6 @@ def readfile(vol, f, write=None, report=None, abort=None, nocache=False, stats=N
                     require(consumed == total, "Unexpected end of file: " + name)
                 finally:
                     stop.set()
-                    # Drain one item if producer is blocked on put, then join cleanly before closing data.
                     try:
                         q.get_nowait()
                     except queue.Empty:
@@ -275,12 +334,18 @@ def readfile(vol, f, write=None, report=None, abort=None, nocache=False, stats=N
                     buf = data.read(min(left, CHUNK))
                     require(buf, "Unexpected end of file: " + name)
                     h.update(buf)
+                    if q_acc is not None:
+                        q_acc.update(buf)
                     if write:
                         write(buf)
                     if report:
                         report(len(buf))
                     left -= len(buf)
             require(stamp(os.fstat(data.fileno())) == f["sig"], "Source changed during read")
+    if q_acc is not None:
+        qhex = q_acc.hexdigest()
+        if qhex:
+            f["quick"] = qhex
     return h.hexdigest()
 
 
@@ -329,8 +394,16 @@ class Server:
         self.process = subprocess.Popen(
             servercmd(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None
         )
-        self._buf = bytearray()
-        self._stats = None
+        try:
+            self._buf = bytearray()
+            self._stats = None
+        except Exception:
+            try:
+                self.process.kill()
+                self.process.wait(timeout=2)
+            except Exception:
+                pass
+            raise
 
     def __enter__(self):
         return self
@@ -390,11 +463,21 @@ class Server:
         self.process.stdin.flush()
         return self.reply()
 
-    def upload(self, vol, f, p, tick):
+    def upload(self, vol, f, p, tick, abort=None):
         require(
             self.call("store", p, f["sig"][2], f["sig"][3]) == "ready", f"File not accepted by {server_name()}"
         )
-        h = readfile(vol, f, self.process.stdin.write, tick, stats=self._stats)
+        # Use F_NOCACHE on large bulk upload reads so big card dumps do not evict macOS working-set caches.
+        h = readfile(
+            vol,
+            f,
+            self.process.stdin.write,
+            tick,
+            abort=abort,
+            nocache=f["sig"][2] >= CHUNK,
+            stats=self._stats,
+            capture_quick=True,
+        )
         if f.get("hash"):
             require(h == f["hash"], "Source changed during upload")
         self.process.stdin.write(h.encode() + b"\n")
@@ -425,6 +508,159 @@ _EXIF_TAGS_PHOTO = [
     "ModifyDate",
     "FileType",
 ]
+
+
+def _parse_tiff_exif(buf, base):
+    """Parse standard TIFF IFD0 + ExifIFD from an in-memory buffer. Returns dict or None to fall back."""
+    end = len(buf)
+    if base + 8 > end:
+        return None
+    order = buf[base : base + 2]
+    if order == b"II":
+        endian = "<"
+    elif order == b"MM":
+        endian = ">"
+    else:
+        return None
+    magic, ifd0 = struct.unpack_from(endian + "HI", buf, base + 2)
+    if magic != 42:
+        return None
+
+    def read_ifd(offset):
+        pos = base + offset
+        if pos < base or pos + 2 > end:
+            return None
+        (count,) = struct.unpack_from(endian + "H", buf, pos)
+        if count > 256 or pos + 2 + count * 12 > end:
+            return None
+        tags = {}
+        for i in range(count):
+            entry = pos + 2 + i * 12
+            tag, ftype, cnt, val_off = struct.unpack_from(endian + "HHII", buf, entry)
+            if tag not in (0x0110, 0x0132, 0x8769, 0x9003, 0x9004):
+                continue
+            if tag == 0x8769:
+                if ftype not in (4, 13) or cnt != 1:
+                    return None
+                tags[tag] = val_off
+            else:
+                if ftype != 2 or not (0 < cnt <= 256):
+                    return None
+                if cnt <= 4:
+                    raw = buf[entry + 8 : entry + 8 + cnt]
+                else:
+                    spos = base + val_off
+                    if spos < base or spos + cnt > end:
+                        return None
+                    raw = buf[spos : spos + cnt]
+                raw = raw.split(b"\x00", 1)[0]
+                if any(b >= 128 for b in raw):
+                    return None
+                text = raw.decode("ascii").strip()
+                if text and tag not in tags:
+                    tags[tag] = text
+        return tags
+
+    ifd = read_ifd(ifd0)
+    if ifd is None:
+        return None
+    exif_tags = {}
+    if 0x8769 in ifd:
+        exif_tags = read_ifd(ifd[0x8769])
+        if exif_tags is None:
+            return None
+        if 0x9003 not in exif_tags and 0x9004 not in exif_tags:
+            return None
+    out = {}
+    if 0x0110 in ifd:
+        out["IFD0:Model"] = ifd[0x0110]
+    if 0x0132 in ifd:
+        out["IFD0:ModifyDate"] = ifd[0x0132]
+    if 0x9003 in exif_tags:
+        out["ExifIFD:DateTimeOriginal"] = exif_tags[0x9003]
+    if 0x9004 in exif_tags:
+        out["ExifIFD:CreateDate"] = exif_tags[0x9004]
+    return out
+
+
+def _parse_jpeg_exif(buf, start=0):
+    n = len(buf)
+    if start + 4 > n or buf[start : start + 2] != b"\xff\xd8":
+        return None
+    pos = start + 2
+    while pos + 4 <= n:
+        if buf[pos] != 0xFF:
+            return None
+        while pos < n and buf[pos] == 0xFF:
+            pos += 1
+        if pos >= n:
+            return None
+        marker = buf[pos]
+        pos += 1
+        if marker in (0xD9, 0xDA):  # EOI or SOS
+            return None
+        if marker == 0x01 or (0xD0 <= marker <= 0xD7):
+            continue
+        if pos + 2 > n:
+            return None
+        (seg_len,) = struct.unpack_from(">H", buf, pos)
+        if seg_len < 2 or pos + seg_len > n:
+            return None
+        if marker == 0xE1 and seg_len >= 16 and buf[pos + 2 : pos + 8] == b"Exif\x00\x00":
+            return _parse_tiff_exif(buf[pos + 8 : pos + seg_len], 0)
+        pos += seg_len
+    return None
+
+
+def fast_photo_meta(path):
+    """Fast pure-Python EXIF reader for TIFF-based RAWs, JPEGs, and RAFs; returns None to fall back to ExifTool."""
+    suffix = ext(path)
+    if suffix not in ("arw", "nef", "dng", "cr2", "pef", "srw", "jpg", "jpeg", "raf"):
+        return None
+    try:
+        raw_fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(raw_fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size < 16:
+                return None
+            head = f.read(131072)
+            if len(head) < 16:
+                return None
+            if suffix in ("jpg", "jpeg"):
+                if not head.startswith(b"\xff\xd8"):
+                    return None
+                parsed = _parse_jpeg_exif(head, 0)
+                ftype = "JPEG"
+            elif suffix == "raf":
+                if not head.startswith(b"FUJIFILMCCD-RAW ") or len(head) < 92:
+                    return None
+                jpg_off, jpg_len = struct.unpack_from(">II", head, 84)
+                if jpg_len < 16 or jpg_off + jpg_len > st.st_size:
+                    return None
+                parsed = None
+                if jpg_off + 16 <= len(head):
+                    parsed = _parse_jpeg_exif(head[jpg_off : min(len(head), jpg_off + jpg_len)], 0)
+                want = min(jpg_len, 131072)
+                if parsed is None and jpg_off + want > len(head):
+                    f.seek(jpg_off)
+                    jbuf = f.read(want)
+                    parsed = _parse_jpeg_exif(jbuf, 0)
+                ftype = "RAF"
+            else:
+                if head[:4] not in (b"II*\x00", b"MM\x00*"):
+                    return None
+                if suffix == "cr2" and head[8:12] != b"CR\x02\x00":
+                    return None
+                parsed = _parse_tiff_exif(head, 0)
+                ftype = suffix.upper()
+    except Exception:
+        return None
+    if not parsed:
+        return None
+    if not any(dateval(parsed.get(k, "")) for k in ("ExifIFD:DateTimeOriginal", "ExifIFD:CreateDate")):
+        return None
+    parsed["File:FileType"] = ftype
+    return parsed
 
 
 class _ExifTool:
@@ -772,18 +1008,63 @@ def inventory(v):
         ):
             photo_keys.append(key)
 
-    batches = [video_keys[i : i + 40] for i in range(0, len(video_keys), 40)] + [
-        photo_keys[i : i + 40] for i in range(0, len(photo_keys), 40)
-    ]
+    # Fast native header pass for TIFF-based RAWs, JPEGs, and RAFs; fall back to ExifTool for everything else.
+    meta_by_path = {}
+    fallback_photos = []
     total_candidates = len(video_keys) + len(photo_keys)
-    batch_results = [None] * len(batches)
+    done_count = 0
+    if photo_keys:
+        emit(event="progress", phase="Reading capture dates", file="", fraction=0.0)
+        if len(photo_keys) == 1:
+            p = root / allfiles[photo_keys[0]]["rel"]
+            parsed = fast_photo_meta(p)
+            if parsed is not None:
+                meta_by_path[str(p)] = parsed
+                done_count += 1
+            else:
+                fallback_photos.append(photo_keys[0])
+        else:
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(photo_keys)))
+            try:
+                futs = {pool.submit(fast_photo_meta, root / allfiles[k]["rel"]): k for k in photo_keys}
+                scanned_fast = 0
+                for fut in concurrent.futures.as_completed(futs):
+                    k = futs[fut]
+                    p = root / allfiles[k]["rel"]
+                    parsed = fut.result()
+                    if parsed is not None:
+                        meta_by_path[str(p)] = parsed
+                        done_count += 1
+                    else:
+                        fallback_photos.append(k)
+                    scanned_fast += 1
+                    if scanned_fast % 32 == 0 or scanned_fast == len(photo_keys):
+                        emit(
+                            event="progress",
+                            phase="Reading capture dates",
+                            file="",
+                            fraction=done_count / max(1, total_candidates),
+                        )
+            except Exception:
+                pool.shutdown(wait=True, cancel_futures=True)
+                raise
+            else:
+                pool.shutdown(wait=True)
+
+    batches = [video_keys[i : i + 40] for i in range(0, len(video_keys), 40)] + [
+        fallback_photos[i : i + 40] for i in range(0, len(fallback_photos), 40)
+    ]
     if batches:
         with exif_session():
             if len(batches) == 1:
-                emit(event="progress", phase="Reading capture dates", file="", fraction=0.0)
-                batch_results[0] = dict(metadata([str(root / allfiles[k]["rel"]) for k in batches[0]]))
+                emit(
+                    event="progress",
+                    phase="Reading capture dates",
+                    file="",
+                    fraction=done_count / max(1, total_candidates),
+                )
+                meta_by_path.update(metadata([str(root / allfiles[k]["rel"]) for k in batches[0]]))
             else:
-                done_count = 0
                 pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(batches)))
                 try:
                     futures = {
@@ -795,7 +1076,7 @@ def inventory(v):
                     }
                     for fut in concurrent.futures.as_completed(futures):
                         idx = futures[fut]
-                        batch_results[idx] = fut.result()
+                        meta_by_path.update(fut.result())
                         done_count += len(batches[idx])
                         emit(
                             event="progress",
@@ -811,55 +1092,54 @@ def inventory(v):
 
     output = []
     model = ""
-    for keys, data in zip(batches, batch_results):
-        for k in keys:
-            f = allfiles[k]
-            p = root / f["rel"]
-            kind = "video" if ext(p) in VIDEO else "photo"
-            meta = data.get(str(p), {})
-            model = model or field(meta, "DeviceModelName") or field(meta, "Model")
-            if (
-                k in blocked
-                or not field(meta, "FileType")
-                or (
-                    kind == "video"
-                    and (
-                        "truncat" in field(meta, "Warning").lower()
-                        or not field(meta, "Duration")
-                        or field(meta, "FileType").lower()
-                        not in VIDEO | {"quicktime", "matroska", "m4v", "3gp"}
-                    )
+    for k in video_keys + photo_keys:
+        f = allfiles[k]
+        p = root / f["rel"]
+        kind = "video" if ext(p) in VIDEO else "photo"
+        meta = meta_by_path.get(str(p), {})
+        model = model or field(meta, "DeviceModelName") or field(meta, "Model")
+        if (
+            k in blocked
+            or not field(meta, "FileType")
+            or (
+                kind == "video"
+                and (
+                    "truncat" in field(meta, "Warning").lower()
+                    or not field(meta, "Duration")
+                    or field(meta, "FileType").lower()
+                    not in VIDEO | {"quicktime", "matroska", "m4v", "3gp"}
                 )
-            ):
-                held.append(f["rel"] + " (incomplete or unsupported media set)")
-                continue
-            sidecars = [allfiles[j] for j in sorted(members[k])]
-            xml_date = ""
-            if kind == "video":
-                try:
-                    for sc in sidecars:
-                        if sc["rel"].lower().endswith("m01.xml"):
-                            xml_date, camera = sonyxml(root / sc["rel"], meta)
-                            model = model or camera
-                except (ET.ParseError, Problem) as e:
-                    held.append(f["rel"] + " (check camera XML)")
-                    continue
-            date = date_for(meta, kind, xml_date)
-            if not date and kind == "video":
-                held.append(f["rel"] + " (no recording date)")
-                continue
-            if not date:
-                date = dt.datetime.fromtimestamp(f["sig"][3] / 1e9).date().isoformat()
-            cat = (
-                CLIPS
-                if kind == "video"
-                else "jpg"
-                if ext(p) in ("jpg", "jpeg")
-                else "heif"
-                if ext(p) in ("hif", "heic", "heif")
-                else "raw"
             )
-            output.append(dict(kind=kind, day=date, category=cat, files=[f] + sidecars))
+        ):
+            held.append(f["rel"] + " (incomplete or unsupported media set)")
+            continue
+        sidecars = [allfiles[j] for j in sorted(members[k])]
+        xml_date = ""
+        if kind == "video":
+            try:
+                for sc in sidecars:
+                    if sc["rel"].lower().endswith("m01.xml"):
+                        xml_date, camera = sonyxml(root / sc["rel"], meta)
+                        model = model or camera
+            except (ET.ParseError, Problem) as e:
+                held.append(f["rel"] + " (check camera XML)")
+                continue
+        date = date_for(meta, kind, xml_date)
+        if not date and kind == "video":
+            held.append(f["rel"] + " (no recording date)")
+            continue
+        if not date:
+            date = dt.datetime.fromtimestamp(f["sig"][3] / 1e9).date().isoformat()
+        cat = (
+            CLIPS
+            if kind == "video"
+            else "jpg"
+            if ext(p) in ("jpg", "jpeg")
+            else "heif"
+            if ext(p) in ("hif", "heic", "heif")
+            else "raw"
+        )
+        output.append(dict(kind=kind, day=date, category=cat, files=[f] + sidecars))
     return dict(vol=v, groups=output, held=held, model=model, fingerprint=fingerprint(allfiles, bad))
 
 
@@ -898,13 +1178,79 @@ def _byte_batches(items, size_fn, max_count=HASH_BATCH_COUNT, max_bytes=HASH_BAT
         yield batch
 
 
+_RECEIPT_CACHE = {}
+
+
+def _load_receipt_index(vol_uuid):
+    """Map (vol_uuid, rel, size, mtime_ns, quick) -> sha256 from recent card-full verified local receipts."""
+    if not vol_uuid:
+        return {}
+    try:
+        receipt_dir = Path.home() / "Library/Application Support/Move & Copy/Receipts"
+        if not receipt_dir.is_dir():
+            return {}
+        dir_mtime = receipt_dir.stat().st_mtime_ns
+        srv_name = server_name()
+        cache_key = (vol_uuid, srv_name, REMOTE, SORTED, dir_mtime)
+        if cache_key in _RECEIPT_CACHE:
+            return _RECEIPT_CACHE[cache_key]
+        files = sorted(
+            receipt_dir.glob("*.jsonl"),
+            key=lambda p: p.stat().st_mtime_ns if p.exists() else 0,
+            reverse=True,
+        )[:50]
+    except OSError:
+        return {}
+    index = {}
+    for path in files:
+        try:
+            lines = path.read_text(encoding="utf8").splitlines()
+            if len(lines) < 2:
+                continue
+            header = json.loads(lines[0])
+            tail = json.loads(lines[-1])
+            if (
+                not tail.get("complete")
+                or header.get("library") != REMOTE
+                or header.get("server") != srv_name
+                or header.get("sorted") != SORTED
+            ):
+                continue
+        except Exception:
+            continue
+        for raw in lines[1:-1]:
+            try:
+                row = json.loads(raw)
+                if not isinstance(row, dict) or row.get("source") != "card-full":
+                    continue
+                sig = row.get("sig")
+                sha = row.get("sha256")
+                if (
+                    isinstance(row.get("verified"), str)
+                    and row.get("vol") == vol_uuid
+                    and isinstance(row.get("quick"), str)
+                    and len(row["quick"]) == 64
+                    and isinstance(sig, list)
+                    and len(sig) >= 4
+                    and isinstance(sha, str)
+                    and re.fullmatch(r"[0-9a-f]{64}", sha)
+                ):
+                    key = (vol_uuid, row["verified"], sig[2], sig[3], row["quick"])
+                    index.setdefault(key, sha)
+            except Exception:
+                continue
+    _RECEIPT_CACHE.clear()
+    _RECEIPT_CACHE[cache_key] = index
+    return index
+
+
 def _filter_opts(index, f, kind, day=None):
     opts = index.get(str(f["sig"][2]), [])
     if kind == "video":
         opts = [
             p
             for p in opts
-            if re.fullmatch(re.escape(SORTED) + r"/\d{4}-\d{2}-\d{2}/" + re.escape(CLIPS) + "/[^/]+", p)
+            if re.fullmatch(re.escape(SORTED) + r"/\d{4}-\d\d-\d\d/" + re.escape(CLIPS) + "/[^/]+", p)
             and Path(p).name.casefold() == display(f).casefold()
         ]
     else:
@@ -940,19 +1286,46 @@ def found(server, index, v, f, kind, progress=None, day=None):
     return None
 
 
-def match_batch(server, index, v, items, kind, phase):
-    """Distributed simultaneous Mac + Tower matcher for a batch of (file, day) pairs."""
+def match_batch(server, index, v, items, kind, phase, allow_hints=True):
+    """Distributed O(N) Mac (4-thread) + Tower (8-thread) matcher with preview receipt shortcut."""
     if not items:
         return {}
+
+    # Pre-filter server index once per size (eliminates O(N^2) per-file regex/sort overhead).
+    video_re = (
+        re.compile(re.escape(SORTED) + r"/\d{4}-\d\d-\d\d/" + re.escape(CLIPS) + r"/[^/]+")
+        if kind == "video"
+        else None
+    )
+    filtered_by_size = {}
+    video_by_size_name = {}
     candidates = []
     for f, day in items:
-        opts = _filter_opts(index, f, kind, day=day)
-        candidates.append((f, opts))
+        sz = str(f["sig"][2])
+        if kind == "video":
+            if sz not in video_by_size_name:
+                by_name = defaultdict(list)
+                for p in index.get(sz, []):
+                    if video_re.fullmatch(p):
+                        by_name[Path(p).name.casefold()].append(p)
+                video_by_size_name[sz] = by_name
+            opts = video_by_size_name[sz].get(display(f).casefold(), [])
+        else:
+            if sz not in filtered_by_size:
+                filtered_by_size[sz] = [p for p in index.get(sz, []) if sorted_photo(p)]
+            opts = filtered_by_size[sz]
+        candidates.append((f, day, opts))
 
-    # Stage 1: Simultaneous quick partial-hash pre-filter (Mac SD card + Tower NVMe)
-    need_quick = [(f, opts) for f, opts in candidates if opts and not f.get("hash")]
+    # Stage 1: Simultaneous 192 KB quick partial-hash pre-filter (Mac 4-thread + Tower 8-thread).
+    # Run quick pre-filter even when f already has a full hash whenever multiple same-size candidates exist,
+    # avoiding O(N) redundant full server hashes on uncompressed RAW shoots.
+    need_quick = [
+        (f, day, opts)
+        for f, day, opts in candidates
+        if opts and (not f.get("hash") or len(opts) > 1)
+    ]
     if need_quick:
-        all_q_paths = list(dict.fromkeys(p for _, opts in need_quick for p in opts))
+        all_q_paths = list(dict.fromkeys(p for _, _, opts in need_quick for p in opts))
         q_box = {}
         q_err = []
 
@@ -968,34 +1341,69 @@ def match_batch(server, index, v, items, kind, phase):
         t = threading.Thread(target=fetch_remote_quick, daemon=True)
         t.start()
         try:
-            for i, (f, _) in enumerate(need_quick):
-                if not f.get("quick"):
-                    emit(
-                        event="progress",
-                        phase=phase,
-                        file=display(f),
-                        fraction=i / max(1, len(need_quick)),
-                    )
-                    f["quick"] = quickread(v, f)
+            to_qread = [f for f, _, _ in need_quick if not f.get("quick")]
+            if len(to_qread) == 1:
+                emit(event="progress", phase=phase, file=display(to_qread[0]), fraction=0.0)
+                to_qread[0]["quick"] = quickread(v, to_qread[0])
+            elif len(to_qread) > 1:
+                done_q = 0
+                pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(to_qread)))
+                try:
+                    futs = {pool.submit(quickread, v, f): f for f in to_qread}
+                    for fut in concurrent.futures.as_completed(futs):
+                        f = futs[fut]
+                        f["quick"] = fut.result()
+                        done_q += 1
+                        if done_q % 8 == 0 or done_q == len(to_qread):
+                            emit(
+                                event="progress",
+                                phase=phase,
+                                file=display(f),
+                                fraction=done_q / len(to_qread),
+                            )
+                except Exception:
+                    pool.shutdown(wait=True, cancel_futures=True)
+                    raise
+                else:
+                    pool.shutdown(wait=True)
         finally:
             t.join()
         if q_err:
             raise q_err[0]
         qmap = q_box["data"]
+        by_size_quick = defaultdict(list)
+        if kind == "video":
+            by_sz_name_q = defaultdict(list)
+            for p, entry in qmap.items():
+                by_sz_name_q[(entry[1][2], Path(p).name.casefold(), entry[0])].append(p)
+        else:
+            for p, entry in qmap.items():
+                by_size_quick[(entry[1][2], entry[0])].append(p)
         narrowed = []
-        for f, opts in candidates:
-            if opts and not f.get("hash"):
+        for f, day, opts in candidates:
+            if opts and (not f.get("hash") or len(opts) > 1):
                 q = f["quick"]
-                opts = [p for p in opts if p in qmap and qmap[p][0] == q]
-            narrowed.append((f, opts))
+                if kind == "video":
+                    opts = by_sz_name_q.get((f["sig"][2], display(f).casefold(), q), [])
+                else:
+                    opts = by_size_quick.get((f["sig"][2], q), [])
+            narrowed.append((f, day, opts))
         candidates = narrowed
 
-    # Stage 2: Simultaneous full SHA-256 verification (byte-budgeted batches on Tower)
-    need_full = [(f, opts) for f, opts in candidates if opts]
+    # Stage 2: Simultaneous full SHA-256 verification (byte-budgeted on Tower, O(1) indexed join).
+    need_full = [(f, day, opts) for f, day, opts in candidates if opts]
     matches = {}
     if need_full:
+        receipt_hints = _load_receipt_index(v.get("uuid", "")) if allow_hints else {}
+        hinted = {}
+        for f, _, _ in need_full:
+            if not f.get("hash") and f.get("quick") and receipt_hints:
+                key = (v.get("uuid", ""), f["rel"], f["sig"][2], f["sig"][3], f["quick"])
+                if key in receipt_hints:
+                    hinted[f["rel"]] = receipt_hints[key]
+
         path_sizes = {}
-        for f, opts in need_full:
+        for f, _, opts in need_full:
             for p in opts:
                 path_sizes.setdefault(p, f["sig"][2])
         all_h_paths = list(path_sizes.keys())
@@ -1014,7 +1422,7 @@ def match_batch(server, index, v, items, kind, phase):
         t = threading.Thread(target=fetch_remote_hash, daemon=True)
         t.start()
         try:
-            to_read = [f for f, _ in need_full if not f.get("hash")]
+            to_read = [f for f, _, _ in need_full if not f.get("hash") and f["rel"] not in hinted]
             for i, f in enumerate(to_read):
                 emit(
                     event="progress",
@@ -1022,17 +1430,57 @@ def match_batch(server, index, v, items, kind, phase):
                     file=display(f),
                     fraction=i / max(1, len(to_read)),
                 )
-                f["hash"] = readfile(v, f)
+                f["hash"] = readfile(v, f, nocache=f["sig"][2] >= CHUNK, capture_quick=True)
+                f.pop("fromReceipt", None)
         finally:
             t.join()
         if h_err:
             raise h_err[0]
         hmap = h_box["data"]
-        for f, opts in need_full:
-            for p in opts:
-                if p in hmap and hmap[p][0] == f["hash"]:
-                    matches[f["rel"]] = p
-                    break
+
+        # Group remote verified paths by (size, sha256) and rank only actual matching paths.
+        by_size_sha = defaultdict(list)
+        for p, entry in hmap.items():
+            by_size_sha[(entry[1][2], entry[0])].append(p)
+
+        def best_match(f, day, sha, allowed_opts):
+            hit_paths = by_size_sha.get((f["sig"][2], sha), [])
+            if not hit_paths:
+                return None
+            if len(allowed_opts) == 1:
+                only = allowed_opts[0]
+                return only if only in hit_paths else None
+            allowed_set = set(allowed_opts)
+            valid = [p for p in hit_paths if p in allowed_set]
+            if not valid:
+                return None
+            if len(valid) == 1:
+                return valid[0]
+            disp = display(f)
+            disp_cf = disp.casefold()
+            return min(
+                valid,
+                key=lambda p: (
+                    bool(day and p.split("/")[1] != day),
+                    Path(p).name.casefold() != disp_cf,
+                    Path(p).name != disp,
+                ),
+            )
+
+        for f, day, opts in need_full:
+            if not f.get("hash") and f["rel"] in hinted:
+                expected_sha = hinted[f["rel"]]
+                matched_path = best_match(f, day, expected_sha, opts)
+                if matched_path is not None:
+                    f["hash"] = expected_sha
+                    f["fromReceipt"] = True
+                    matches[f["rel"]] = matched_path
+                    continue
+                f["hash"] = readfile(v, f, nocache=f["sig"][2] >= CHUNK, capture_quick=True)
+                f.pop("fromReceipt", None)
+            matched_path = best_match(f, day, f["hash"], opts)
+            if matched_path is not None:
+                matches[f["rel"]] = matched_path
     return matches
 
 
@@ -1042,6 +1490,10 @@ def plan_videos(doc, server, ix=None):
         return
     if ix is None:
         ix = server.call("index", [g["files"][0]["sig"][2] for g in videos])
+    video_items = [(g["files"][0], g["day"]) for g in videos]
+    video_matches = match_batch(
+        server, ix, doc["vol"], video_items, "video", f"Checking videos on {server_name()}"
+    )
     dir_cache = {}
     taken = set()
     for i, g in enumerate(videos):
@@ -1052,7 +1504,7 @@ def plan_videos(doc, server, ix=None):
             file=display(f),
             fraction=i / len(videos),
         )
-        exists = found(server, ix, doc["vol"], f, "video", day=g["day"])
+        exists = video_matches.get(f["rel"])
         if exists:
             g["day"] = exists.split("/")[1]
         dest_parent = target(g)
@@ -1072,7 +1524,11 @@ def plan_videos(doc, server, ix=None):
                 actual_name = names_in_dir[display(item).casefold()]
                 actual_dest = dest_parent + "/" + actual_name
                 item["dest"] = actual_dest
-                item["hash"] = readfile(doc["vol"], item)
+                if not item.get("hash"):
+                    item["hash"] = readfile(
+                        doc["vol"], item, nocache=item["sig"][2] >= CHUNK, capture_quick=True
+                    )
+                    item.pop("fromReceipt", None)
                 require(
                     server.call("hash", actual_dest, False)[0] == item["hash"],
                     "Different file already at " + actual_dest + ". No replacement was made.",
@@ -1204,7 +1660,7 @@ def wait_for_resume(meter, abort_event=None, active_workers=None):
     finally:
         with meter.lock:
             meter.pause_waiters = max(0, meter.pause_waiters - 1)
-            if meter.pause_waiters == 0 and meter.paused_active:
+            if meter.paused_active and (not paused or (abort_event and abort_event.is_set()) or meter.pause_waiters == 0):
                 if meter.pause_start is not None:
                     delay = time.monotonic() - meter.pause_start
                     meter.start += delay
@@ -1268,7 +1724,7 @@ def checkpoint(v):
     require(volume(v["path"]) == v, "The device changed. Reconnect it and scan again.")
 
 
-def makeplan(doc, groups, s):
+def makeplan(doc, groups, s, allow_hints=False, fresh_reads=False):
     v = doc["vol"]
     photo_groups = [g for g in groups if g["kind"] == "photo"]
     video_groups = [g for g in groups if g["kind"] == "video"]
@@ -1287,6 +1743,10 @@ def makeplan(doc, groups, s):
                 pass
             require(f["rel"] not in seen, "Ambiguous source files")
             seen.add(f["rel"])
+            # Receipt hints are preview-only; Move also requires a fresh full card read in this session.
+            if (not allow_hints and f.get("fromReceipt")) or fresh_reads:
+                f.pop("hash", None)
+                f.pop("fromReceipt", None)
             if g["kind"] == "video":
                 require(
                     f.get("dest") == target(g) + "/" + display(f)
@@ -1297,6 +1757,8 @@ def makeplan(doc, groups, s):
                     "Invalid video destination",
                 )
                 if f["exists"]:
+                    if not f.get("hash"):
+                        f["hash"] = readfile(v, f, nocache=f["sig"][2] >= CHUNK, capture_quick=True)
                     existing_video_files.append(f)
                 else:
                     dest_parent = f["dest"].rsplit("/", 1)[0]
@@ -1324,7 +1786,9 @@ def makeplan(doc, groups, s):
 
     if photo_groups:
         photo_items = [(g["files"][0], g["day"]) for g in photo_groups]
-        matches = match_batch(s, ix, v, photo_items, "photo", "Checking existing photos")
+        matches = match_batch(
+            s, ix, v, photo_items, "photo", "Checking existing photos", allow_hints=allow_hints
+        )
         pending = {}
         for g in photo_groups:
             f = g["files"][0]
@@ -1341,7 +1805,7 @@ def makeplan(doc, groups, s):
             f.update(exists=False, dest=dest)
 
 
-def sorted_photos(files, s, timeout=480):
+def sorted_photos(files, s, timeout=480, initial_quarantine=None):
     remain = [f for f in files if f["dest"].startswith(INBOX + "/")]
     if not remain:
         return
@@ -1350,6 +1814,8 @@ def sorted_photos(files, s, timeout=480):
     mtimes = {}
     known_by_size = defaultdict(list)
     known_sets = defaultdict(set)
+    baseline_q = set(initial_quarantine or ())
+    poll_delay = 0.25
     while remain:
         emit(
             event="progress",
@@ -1362,24 +1828,38 @@ def sorted_photos(files, s, timeout=480):
         sizes = list({f["sig"][2] for f in remain})
         res = s.call("index_since", sizes, mtimes)
         mtimes = res["mtimes"]
+        new_candidates = []
         for sz, paths in res["matches"].items():
             for p in paths:
                 if sorted_photo(p) and p not in known_sets[sz]:
                     known_sets[sz].add(p)
                     known_by_size[sz].append(p)
-        path_sizes = {}
+                    new_candidates.append(p)
+        # Pre-filter candidate paths using streamed 192 KB quick fingerprint when available.
+        cand_paths = {}
         for f in remain:
             for p in known_by_size.get(str(f["sig"][2]), []):
-                path_sizes.setdefault(p, f["sig"][2])
+                cand_paths.setdefault(p, f["sig"][2])
+        to_hash = list(cand_paths.keys())
+        if to_hash and all(f.get("quick") for f in remain):
+            want_quicks = {(f["sig"][2], f["quick"]) for f in remain}
+            qmap = {}
+            for i in range(0, len(to_hash), 64):
+                qmap.update(s.call("quick_many", to_hash[i : i + 64]))
+            to_hash = [p for p in to_hash if p in qmap and (qmap[p][1][2], qmap[p][0]) in want_quicks]
+        # Perform authoritative sync=True verification once on matched sorted destinations.
         hmap = {}
-        for batch in _byte_batches(list(path_sizes.keys()), lambda p: path_sizes[p]):
-            hmap.update(s.call("hash_many", batch, False))
+        for batch in _byte_batches(to_hash, lambda p: cand_paths[p]):
+            hmap.update(s.call("hash_many", batch, True))
+        matched_any = False
         for f in list(remain):
             for p in known_by_size.get(str(f["sig"][2]), []):
                 entry = hmap.get(p)
-                if entry and entry[0] == f["hash"]:
+                if entry and entry[0] == f["hash"] and entry[1][2] == f["sig"][2]:
                     f["dest"] = p
+                    f["_verified_entry"] = (entry[0], entry[1])
                     remain.remove(f)
+                    matched_any = True
                     break
         if remain:
             # Fail fast if the server's sorter moved an uploaded file into quarantine/.
@@ -1388,7 +1868,7 @@ def sorted_photos(files, s, timeout=480):
                 in_names = s.call("listdir", INBOX)
                 for f in remain:
                     key = display(f).casefold()
-                    if key in q_names and key not in in_names:
+                    if key in q_names and key not in baseline_q and key not in in_names:
                         raise Problem(
                             f"{display(f)} was moved to quarantine on {server_name()}. Check sorter logs."
                         )
@@ -1398,7 +1878,10 @@ def sorted_photos(files, s, timeout=480):
                 + display(remain[0])
                 + f". Check {INBOX}, quarantine or metadata changes.",
             )
-            time.sleep(3)
+            if matched_any or new_candidates:
+                poll_delay = 0.25
+            time.sleep(poll_delay)
+            poll_delay = min(3.0, poll_delay * 2)
 
 
 def logpath():
@@ -1570,12 +2053,18 @@ def transfer(doc, mode, move, s, receipt, authorize, timeout=480):
         for f in files:
             removable(v, f)
     s.call("lock")
-    makeplan(doc, groups, s)
+    makeplan(doc, groups, s, allow_hints=False, fresh_reads=move)
     copies = [f for f in files if not f["exists"]]
     require(
         len(copies) == len({f["dest"].casefold() for f in copies}), "Two new files share a destination"
     )
+    initial_quarantine = (
+        s.call("listdir", "quarantine")
+        if any(f["dest"].startswith(INBOX + "/") for f in copies)
+        else {}
+    )
     prepare = os.getenv("MC_PREPARE", "")
+    recheck_move = os.getenv("MC_RECHECK_MOVE", "1") != "0"
     skip_dir = Path.home() / "Library/Application Support/Move & Copy/Lightroom/skip"
     if prepare == "0":
         skip_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1586,8 +2075,7 @@ def transfer(doc, mode, move, s, receipt, authorize, timeout=480):
     if type(s) is Server:
         s._stats = io_stats
     with open(receipt, "x", encoding="utf8") as log:
-        record(
-            log,
+        header_kw = dict(
             device=v["name"],
             model=doc.get("model", ""),
             library=REMOTE, sorted=SORTED, clips=CLIPS, prepare=prepare,
@@ -1596,101 +2084,134 @@ def transfer(doc, mode, move, s, receipt, authorize, timeout=480):
             selection=mode,
             count=len(files),
         )
-        extra = None
-        if type(s) is Server and len(copies) >= 4:
-            try:
-                extra = Server()
-                extra._stats = io_stats
-            except Exception:
-                extra = None
-        if extra is not None:
-            idx_lock = threading.Lock()
-            log_lock = threading.Lock()
-            next_idx = [0]
-            uploaded_count = [0]
-            active_workers = [2]
-            abort_event = threading.Event()
-            error_box = []
-
-            def upload_worker(srv):
+        if move:
+            header_kw["recheck"] = recheck_move
+        record(log, **header_kw)
+        # Adaptive byte-aware multi-channel SSH upload (2–4 channels for 10GbE / CFexpress, largest-first).
+        target_workers = 1
+        if type(s) is Server and len(copies) >= 2:
+            if copied_bytes >= 256 * 1024 * 1024 and len(copies) >= 8:
+                target_workers = 4
+            elif copied_bytes >= 128 * 1024 * 1024 and len(copies) >= 3:
+                target_workers = 3
+            elif copied_bytes >= 64 * 1024 * 1024 or len(copies) >= 4:
+                target_workers = 2
+        upload_queue = (
+            sorted(copies, key=lambda item: item["sig"][2], reverse=True)
+            if target_workers > 1
+            else copies
+        )
+        with contextlib.ExitStack() as pool_stack:
+            workers = [s]
+            for _ in range(target_workers - 1):
+                srv_extra = None
                 try:
-                    while not abort_event.is_set():
-                        with idx_lock:
-                            if next_idx[0] >= len(copies):
-                                return
-                            idx = next_idx[0]
-                            f = copies[idx]
-                            next_idx[0] += 1
-                        with meter.lock:
-                            meter.name = display(f)
-                            meter.path = f["dest"].rsplit("/", 1)[0] + "/"
-                            meter.file_index = idx + 1
-                            meter.bottleneck = _bottleneck_label(io_stats)
-                        meter.report(force=True)
-                        f["hash"] = srv.upload(v, f, f["dest"], meter.report)
-                        if prepare == "0" and f["dest"].startswith(INBOX + "/"):
-                            (skip_dir / (str(f["sig"][2]) + "-" + f["hash"])).touch(mode=0o600)
+                    srv_extra = Server()
+                    srv_extra.call("ping")
+                    pool_stack.enter_context(srv_extra)
+                    srv_extra._stats = io_stats
+                    workers.append(srv_extra)
+                except Exception:
+                    if srv_extra is not None:
+                        try:
+                            srv_extra.__exit__(None, None, None)
+                        except Exception:
+                            pass
+                    break
+            if len(workers) > 1:
+                idx_lock = threading.Lock()
+                log_lock = threading.Lock()
+                next_idx = [0]
+                uploaded_count = [0]
+                active_workers = [len(workers)]
+                abort_event = threading.Event()
+                error_box = []
+
+                def upload_worker(srv):
+                    try:
+                        while not abort_event.is_set():
+                            with idx_lock:
+                                if next_idx[0] >= len(upload_queue):
+                                    return
+                                idx = next_idx[0]
+                                f = upload_queue[idx]
+                                next_idx[0] += 1
+                            with meter.lock:
+                                meter.name = display(f)
+                                meter.path = f["dest"].rsplit("/", 1)[0] + "/"
+                                meter.file_index = idx + 1
+                                meter.bottleneck = _bottleneck_label(io_stats)
+                            meter.report(force=True)
+                            if type(srv) is Server:
+                                f["hash"] = srv.upload(v, f, f["dest"], meter.report, abort=abort_event)
+                            else:
+                                f["hash"] = srv.upload(v, f, f["dest"], meter.report)
+                            f.pop("fromReceipt", None)
+                            if prepare == "0" and f["dest"].startswith(INBOX + "/"):
+                                (skip_dir / (str(f["sig"][2]) + "-" + f["hash"])).touch(mode=0o600)
+                            with log_lock:
+                                uploaded_count[0] += 1
+                                do_sync = (uploaded_count[0] % 16 == 0) or (uploaded_count[0] == len(upload_queue))
+                                record(log, sync=do_sync, uploaded=f["dest"], sha256=f["hash"])
+                            wait_for_resume(meter, abort_event=abort_event, active_workers=active_workers)
+                    except Exception as exc:
                         with log_lock:
-                            uploaded_count[0] += 1
-                            do_sync = (uploaded_count[0] % 16 == 0) or (uploaded_count[0] == len(copies))
-                            record(log, sync=do_sync, uploaded=f["dest"], sha256=f["hash"])
-                        wait_for_resume(meter, abort_event=abort_event, active_workers=active_workers)
-                except Exception as exc:
-                    with log_lock:
-                        error_box.append(exc)
-                    abort_event.set()
-                finally:
+                            error_box.append(exc)
+                        abort_event.set()
+                    finally:
+                        with meter.lock:
+                            active_workers[0] = max(0, active_workers[0] - 1)
+                            if (
+                                paused
+                                and not abort_event.is_set()
+                                and active_workers[0] > 0
+                                and meter.pause_waiters >= active_workers[0]
+                                and not meter.paused_active
+                            ):
+                                meter.paused_active = True
+                                meter.pause_start = time.monotonic()
+                                emit(
+                                    event="progress",
+                                    phase="Paused",
+                                    fraction=meter.done / max(1, meter.total),
+                                    bytes=meter.done,
+                                    total=meter.total,
+                                )
+
+                threads = [
+                    threading.Thread(target=upload_worker, args=(srv,), daemon=True)
+                    for srv in workers
+                ]
+                for th in threads:
+                    th.start()
+                for th in threads:
+                    th.join()
+                if error_box:
+                    raise error_box[0]
+            else:
+                for idx, f in enumerate(copies, 1):
                     with meter.lock:
-                        active_workers[0] = max(0, active_workers[0] - 1)
-                        if (
-                            paused
-                            and not abort_event.is_set()
-                            and active_workers[0] > 0
-                            and meter.pause_waiters >= active_workers[0]
-                            and not meter.paused_active
-                        ):
-                            meter.paused_active = True
-                            meter.pause_start = time.monotonic()
-                            emit(
-                                event="progress",
-                                phase="Paused",
-                                fraction=meter.done / max(1, meter.total),
-                                bytes=meter.done,
-                                total=meter.total,
-                            )
+                        meter.name = display(f)
+                        meter.path = f["dest"].rsplit("/", 1)[0] + "/"
+                        meter.file_index = idx
+                        meter.bottleneck = _bottleneck_label(io_stats)
+                    meter.report(force=True)
+                    f["hash"] = s.upload(v, f, f["dest"], meter.report)
+                    f.pop("fromReceipt", None)
+                    if prepare == "0" and f["dest"].startswith(INBOX + "/"):
+                        # Match only complete uploads by size and content, even after renames.
+                        (skip_dir / (str(f["sig"][2]) + "-" + f["hash"])).touch(mode=0o600)
+                    record(log, sync=(idx % 16 == 0 or idx == len(copies)), uploaded=f["dest"], sha256=f["hash"])
+                    wait_for_resume(meter)
 
-            with extra:
-                t1 = threading.Thread(target=upload_worker, args=(s,), daemon=True)
-                t2 = threading.Thread(target=upload_worker, args=(extra,), daemon=True)
-                t1.start()
-                t2.start()
-                t1.join()
-                t2.join()
-            if error_box:
-                raise error_box[0]
-        else:
-            for idx, f in enumerate(copies, 1):
-                with meter.lock:
-                    meter.name = display(f)
-                    meter.path = f["dest"].rsplit("/", 1)[0] + "/"
-                    meter.file_index = idx
-                    meter.bottleneck = _bottleneck_label(io_stats)
-                meter.report(force=True)
-                f["hash"] = s.upload(v, f, f["dest"], meter.report)
-                if prepare == "0" and f["dest"].startswith(INBOX + "/"):
-                    # Match only complete uploads by size and content, even after renames.
-                    (skip_dir / (str(f["sig"][2]) + "-" + f["hash"])).touch(mode=0o600)
-                record(log, sync=(idx % 16 == 0 or idx == len(copies)), uploaded=f["dest"], sha256=f["hash"])
-                wait_for_resume(meter)
-
-        sorted_photos(files, s, timeout)
+        sorted_photos(files, s, timeout, initial_quarantine=initial_quarantine)
 
         # Run Mac SD-card original recheck simultaneously with Tower NVMe verification on Move.
         recheck_abort = threading.Event()
         recheck_err = []
         recheck_thread = None
         recheck_meter = None
-        if move:
+        if move and recheck_move:
             recheck_meter = Meter(sum(f["sig"][2] for f in files), "Rechecking originals", silent=True)
 
             def run_recheck():
@@ -1731,21 +2252,30 @@ def transfer(doc, mode, move, s, receipt, authorize, timeout=480):
                     path=first["dest"].rsplit("/", 1)[0] + "/",
                     fraction=verified_so_far / len(files),
                 )
-                hmap = s.call("hash_many", [f["dest"] for f in batch], True)
+                need_verify = [f for f in batch if not f.get("_verified_entry")]
+                hmap = s.call("hash_many", [f["dest"] for f in need_verify], True) if need_verify else {}
                 for f in batch:
-                    entry = hmap.get(f["dest"])
+                    entry = f.pop("_verified_entry", None) or hmap.get(f["dest"])
                     require(entry is not None, "Missing verified file: " + display(f))
                     h, meta = entry
                     require(h == f["hash"] and meta[2] == f["sig"][2], "Final checksum mismatch: " + display(f))
                     checked.append([f["dest"], meta])
                     verified_so_far += 1
-                    record(
-                        log,
-                        sync=(verified_so_far % 16 == 0 or verified_so_far == len(files)),
+                    row_kw = dict(
                         verified=f["rel"],
                         path=f["dest"],
                         sha256=h,
                         existing=f["exists"],
+                        source="hint" if f.get("fromReceipt") else "card-full",
+                        vol=v.get("uuid", ""),
+                        sig=f["sig"],
+                    )
+                    if f.get("quick"):
+                        row_kw["quick"] = f["quick"]
+                    record(
+                        log,
+                        sync=(verified_so_far % 16 == 0 or verified_so_far == len(files)),
+                        **row_kw,
                     )
         except Exception:
             recheck_abort.set()
@@ -1753,19 +2283,21 @@ def transfer(doc, mode, move, s, receipt, authorize, timeout=480):
                 recheck_thread.join()
             raise
 
-        if move and recheck_thread is not None:
-            if recheck_thread.is_alive():
-                with recheck_meter.lock:
-                    recheck_meter.silent = False
-                recheck_meter.report(force=True)
-            recheck_thread.join()
-            if recheck_err:
-                raise recheck_err[0]
+        if move:
+            if recheck_thread is not None:
+                if recheck_thread.is_alive():
+                    with recheck_meter.lock:
+                        recheck_meter.silent = False
+                    recheck_meter.report(force=True)
+                recheck_thread.join()
+                if recheck_err:
+                    raise recheck_err[0]
             checkpoint(v)
 
         require(s.call("check", checked), "Library changed")
         removed = 0
         if move:
+            wait_for_resume(meter)
             checkpoint(v)
             for f in files:
                 removable(v, f)
