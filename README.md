@@ -81,11 +81,11 @@ When macOS asks, allow **Local Network** to reach your server and **Removable Vo
 
 ## First transfer
 
-1. **Connect your camera or card.** Use USB mass storage mode for a camera. By default, Move & Copy scans automatically and waits for your approval.
-2. **Choose Photos, Videos or Both.** The filmstrip helps you identify the card. Check how many items are new and how many already match your library. Open **Review** to check destinations and **Show files** to see individual files, including camera metadata.
-3. **Choose Copy** to keep your originals. If everything already matches, the button reads **Verify** and rechecks the server copies. To remove originals after verification, open the arrow next to the button and choose **Move**.
-4. **Watch the transfer.** The panel shows speed, remaining time and verification progress. Pause takes effect after the current file. Open **Show Details** to see the current filename or stop before cleanup begins.
-5. **Wait for Safe to disconnect** or eject the device in Finder. Automatic ejection applies to single-volume removable camera cards with a `DCIM` folder after a full import with no skipped files. Partial imports stay mounted.
+1. **Connect your camera or card.** Use USB mass storage mode for a camera. By default, Move & Copy scans automatically and waits for your approval. Connected drives in the panel show used/total space and an inline eject button for eligible camera cards. Right-click the menu bar icon for quick access to connected drives, history, health, and settings.
+2. **Choose Photos, Videos or Both.** The filmstrip helps you identify the card. Check how many items are new, how many already match your library, and how much free space remains on the server (Move & Copy warns when free space is tight or when capture dates look ahead of your Mac’s clock). Open **Review** to check destinations and **Show files** to filter by **All**, **New**, or **On server**, see per-file sizes, or reveal source files in Finder. When everything already matches, Move & Copy notes that the selection is verified and safe to format in camera.
+3. **Choose Copy** (or press `Return`) to keep your originals. If everything already matches, the button reads **Verify** and rechecks the server copies. To remove originals after verification, open the arrow next to the button and choose **Move**. Press `⌘R` to rescan or `Esc` to hide the panel.
+4. **Watch the transfer.** The menu bar icon shows live percentage progress and pause/error state even when the panel is hidden. Inside the panel, a pipeline bar tracks **Copy → Sort → Verify → Cleanup** alongside file counts, sorter progress, remaining time, and a speed graph with peak speed and a **Card-limited** / **Network-limited** indicator. Press `Space` (or click pause) to pause after the current file. Open **Show Details** to see the current filename or stop before cleanup begins.
+5. **Wait for Safe to disconnect** or eject the device in Finder. On completion, the summary shows total volume copied, elapsed time, and an **Open Folder** shortcut when your server share is mounted locally. Automatic ejection applies to single-volume removable camera cards with a `DCIM` folder after a full import with no skipped files. Partial imports stay mounted.
 
 > [!WARNING]
 > **Move removes every selected original, including files that were already on the server.** The entire batch must pass verification first. Move & Copy doesn’t create a separate backup or wait for one. To keep originals until your backup finishes, use **Copy**. You can hide Move in **Settings → Transfers → Copy only**.
@@ -106,7 +106,7 @@ The feature was tested with Lightroom Classic 16.0.1 on macOS. Verification chec
 
 ## Settings
 
-Click the gear in the menu bar panel when no scan or transfer is running. **Save** applies changes across all pages. **Cancel** or closing the window discards them.
+Click the gear in the menu bar panel (or press `⌘,`) to open Settings. **Save** applies changes across all pages; **Cancel** or closing the window discards them. While a scan or transfer is running, you can still open **Recent Imports**, **Library Health**, and **Laptop** while configuration pages stay read-only.
 
 <img src="docs/folders.png" width="740" alt="Folders settings with editable inbox, sorted library and video folder names, and a preview of the two destination paths.">
 
@@ -128,7 +128,7 @@ Click the gear in the menu bar panel when no scan or transfer is running. **Save
 
 Changing the server, folder names, scan scope or drive exclusions clears saved reviews. Folder changes leave existing files and the server’s sorter untouched. If you change the video folder, clips in the old folder may be copied again.
 
-**Recent Imports** shows up to 50 receipts from this Mac. **Library Health** can show catalog and backup status when a separate integration is configured.
+**Recent Imports** shows up to 50 receipts from this Mac, including file count, bytes copied, and transfer duration. **Library Health** can show catalog and backup status when a separate integration is configured.
 
 <details>
 <summary>Optional Lightroom Classic and backup integrations</summary>
@@ -147,9 +147,11 @@ In Lightroom Classic, manage automatic imports under **Library → Plug-in Extra
 
 Move & Copy compares SHA-256 checksums and refuses to overwrite conflicting files.
 
-For photos, the app waits for a byte-for-byte match in the sorted library. The default wait is eight minutes. Before Move removes anything, the app verifies the whole batch on the server and reads the originals again. Keep the device connected until cleanup finishes.
+- **Fast duplicate detection without shortcuts on safety:** Scans share a single SSH session, extract capture dates with a parallel pool of persistent ExifTool workers (`-fast`), and index the library with `os.scandir`. When files share a byte size (common with RAW files), Move & Copy runs a 192 KB partial-hash pre-filter (start, middle, and end) concurrently on your Mac and server to reject non-matches immediately, then verifies every actual match with full SHA-256 across parallel server threads.
+- **High-throughput transfers:** Files stream in double-buffered 4 MB chunks over SSH (`Compression=no`, hardware AES-GCM preferred), with two concurrent SSH channels for batches of four or more files. The server hashes bytes as they arrive, `fsync`s the staged file, and publishes atomically with `renameat2`/`renameatx_np` (`RENAME_NOREPLACE`/`RENAME_EXCL`).
+- **Sorting and final verification:** For photos, Move & Copy polls changed folders in `sorted/` for a byte-for-byte match (default wait: eight minutes) and fails immediately if the sorter moves a file into `quarantine/`. Before Move removes anything, Move & Copy verifies the entire batch on the server (with `fsync` on Linux) while simultaneously re-reading originals on the card with `F_NOCACHE` to bypass macOS RAM cache, then verifies server copies again before unlinking via an exFAT-safe staging folder. Keep the device connected until cleanup finishes.
 
-Choose **Receipt** after a transfer or **Settings → Transfers → Show receipts in Finder** for past transfers. Receipts are JSON Lines files in `~/Library/Application Support/Move & Copy/Receipts/`. They contain filenames, paths and hashes. Review them before sharing.
+Choose **Receipt** after a transfer or **Settings → Transfers → Show receipts in Finder** for past transfers. Receipts are JSON Lines files in `~/Library/Application Support/Move & Copy/Receipts/`. They contain filenames, paths, hashes, copied bytes, and duration. Review them before sharing.
 
 ## Troubleshooting
 
@@ -157,7 +159,7 @@ Choose **Receipt** after a transfer or **Settings → Transfers → Show receipt
 | --- | --- |
 | The drive doesn’t appear | Check **Settings → Drives** and the camera’s USB mode. In **System Settings → Privacy & Security → Files and Folders**, check removable volume access. Choose **More → Refresh drives** in the menu bar panel. |
 | The server check fails | Check **System Settings → Privacy & Security → Local Network**, then retry the SSH command above. Confirm the host path and folder names and select **Test connection**. |
-| Photo sorting timed out | Check the receipt, inbox and sorter logs. A rejected file, a slow sorter or a metadata change can prevent verification. The originals stay on the device when sorting times out. |
+| Photo sorting timed out | Check the receipt, inbox and sorter logs. A rejected file moved to `quarantine/` fails immediately with the filename; a slow sorter or metadata change can still trigger a timeout. Originals stay on the device when sorting fails or times out. |
 | Some files remain after Move | Review skipped files before formatting the card. Unselected media, unsupported formats and shared camera databases can remain. |
 | Cleanup was interrupted | Keep the card intact. Some originals may already have been removed. Check the receipt and any `MC-Recovery-…` directory before retrying. |
 
