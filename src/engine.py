@@ -75,6 +75,212 @@ def ids(info):
     return {str(info.get(k, "")).upper() for k in ("VolumeUUID", "DiskUUID")}
 
 
+_CAMERA_USB_VENDORS = {
+    0x054C,  # Sony
+    0x04B0,  # Nikon
+    0x04A9,  # Canon
+    0x04CB,  # Fujifilm
+    0x1A98,  # Leica
+    0x04DA,  # Panasonic
+    0x07B4,  # OM Digital / Olympus
+    0x05CA,  # Ricoh / Pentax
+    0x22B8,  # Hasselblad
+    0x1F3A,  # Sigma
+    0x064F,  # Phase One
+    0x2CA3,  # DJI
+    0x2672,  # GoPro
+    0x2E1A,  # Insta360
+}
+_GENERIC_USB_PRODUCTS = {
+    "dsc",
+    "mass storage",
+    "mass storage device",
+    "usb storage",
+    "card reader",
+    "sd card reader",
+    "usb card reader",
+    "portable ssd",
+    "usb mass storage",
+    "generic storage",
+    "storage device",
+}
+
+
+def _parse_usb_storage_tree(tree):
+    """Map BSD disk names to their deepest (nearest-ancestor) IOUSBHostDevice identity."""
+    entries = {}
+    group_luns = defaultdict(set)
+    group_whole_disks = defaultdict(set)
+
+    def walk(node, active_usb=None, lun=None, dev_product=""):
+        if isinstance(node, list):
+            for ch in node:
+                walk(ch, active_usb, lun, dev_product)
+            return
+        if not isinstance(node, dict):
+            return
+        is_usb_device = (
+            node.get("IOObjectClass") == "IOUSBHostDevice"
+            or (
+                "IOObjectClass" not in node
+                and "idVendor" in node
+                and "idProduct" in node
+                and "bInterfaceClass" not in node
+            )
+        )
+        if is_usb_device and "idVendor" in node and "idProduct" in node:
+            vendor_id = int(node.get("idVendor") or 0)
+            product_id = int(node.get("idProduct") or 0)
+            vendor = str(node.get("USB Vendor Name") or node.get("kUSBVendorString") or "").strip()
+            product = str(node.get("USB Product Name") or node.get("kUSBProductString") or "").strip()
+            serial_raw = str(node.get("USB Serial Number") or node.get("kUSBSerialNumberString") or "").strip()
+            loc_id = node.get("locationID")
+            serial_or_loc = (
+                serial_raw if serial_raw and serial_raw.strip("0") else str(loc_id if loc_id is not None else "")
+            )
+            active_usb = dict(
+                usb_id=f"usb:{vendor_id:04x}:{product_id:04x}:{serial_or_loc}",
+                vendor=vendor,
+                product=product,
+                serial=serial_raw,
+                id_vendor=vendor_id,
+                id_product=product_id,
+            )
+            # Reset storage-level attributes beneath a new USB device node.
+            lun = None
+            dev_product = ""
+        pc = node.get("Protocol Characteristics")
+        if isinstance(pc, dict) and "SCSI Logical Unit Number" in pc:
+            lun = int(pc["SCSI Logical Unit Number"])
+        dc = node.get("Device Characteristics")
+        if isinstance(dc, dict) and dc.get("Product Name"):
+            dev_product = str(dc["Product Name"]).strip()
+        bsd = node.get("BSD Name")
+        if isinstance(bsd, str) and bsd.startswith("disk") and active_usb is not None:
+            usb_id = active_usb["usb_id"]
+            if lun is not None:
+                group_luns[usb_id].add(lun)
+            m = re.match(r"^(disk[0-9]+)", bsd)
+            if m:
+                group_whole_disks[usb_id].add(m.group(1))
+            is_cam = (active_usb["id_vendor"] in _CAMERA_USB_VENDORS) or (
+                dev_product.strip().lower() == "dsc"
+            )
+            entries[bsd] = dict(
+                usb_id=usb_id,
+                vendor=active_usb["vendor"],
+                product=active_usb["product"],
+                serial=active_usb["serial"],
+                lun=lun if lun is not None else 0,
+                is_camera_usb=is_cam,
+            )
+        for ch in node.get("IORegistryEntryChildren", []):
+            walk(ch, active_usb, lun, dev_product)
+
+    walk(tree)
+    for bsd, info in entries.items():
+        uid = info["usb_id"]
+        info["luns"] = sorted(group_luns[uid])
+        info["whole_disks"] = sorted(group_whole_disks[uid])
+    return entries
+
+
+def _usb_storage_map():
+    try:
+        raw = subprocess.check_output(
+            ["/usr/sbin/ioreg", "-r", "-c", "IOUSBHostDevice", "-l", "-a", "-w0"],
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        return _parse_usb_storage_tree(plistlib.loads(raw))
+    except Exception:
+        return {}
+
+
+def _peek_camera_model(root):
+    """Best-effort fast camera model lookup from newest DCIM photo or Sony M01.XML."""
+    try:
+        dcim = root / "DCIM"
+        if dcim.is_dir() and not dcim.is_symlink():
+            subdirs = []
+            for entry in os.scandir(dcim):
+                if entry.name.startswith(".") or not entry.is_dir(follow_symlinks=False):
+                    continue
+                try:
+                    subdirs.append((entry.stat(follow_symlinks=False).st_mtime_ns, Path(entry.path)))
+                except OSError:
+                    continue
+            subdirs.sort(key=lambda item: item[0], reverse=True)
+            for _, folder in subdirs[:3]:
+                candidates = []
+                for entry in os.scandir(folder):
+                    if entry.name.startswith(".") or not entry.is_file(follow_symlinks=False):
+                        continue
+                    p = Path(entry.path)
+                    if ext(p) in PHOTO:
+                        try:
+                            candidates.append((entry.stat(follow_symlinks=False).st_mtime_ns, p))
+                        except OSError:
+                            continue
+                candidates.sort(key=lambda item: item[0], reverse=True)
+                for _, p in candidates[:3]:
+                    parsed = fast_photo_meta(p)
+                    if parsed:
+                        model = field(parsed, "Model").strip()
+                        if model:
+                            return model
+    except Exception:
+        pass
+    try:
+        clip_dir = root / "PRIVATE" / "M4ROOT" / "CLIP"
+        if clip_dir.is_dir() and not clip_dir.is_symlink():
+            xmls = []
+            for entry in os.scandir(clip_dir):
+                if entry.name.startswith(".") or not entry.is_file(follow_symlinks=False):
+                    continue
+                if entry.name.lower().endswith("m01.xml"):
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                        if 0 < st.st_size <= 1024 * 1024:
+                            xmls.append((st.st_mtime_ns, Path(entry.path)))
+                    except OSError:
+                        continue
+            xmls.sort(key=lambda item: item[0], reverse=True)
+            for _, xp in xmls[:2]:
+                raw = xp.read_bytes()
+                if b"<!DOCTYPE" in raw.upper():
+                    continue
+                tree = ET.fromstring(raw)
+                if not tree.tag.endswith("NonRealTimeMeta"):
+                    continue
+                for el in tree.iter():
+                    if el.tag.split("}")[-1] == "Device":
+                        model = str(el.attrib.get("modelName", "")).strip()
+                        if model:
+                            return model
+    except Exception:
+        pass
+    return ""
+
+
+def _count_expected_camera_slots(usb_info, inventory):
+    whole_disks = set(usb_info.get("whole_disks") or [])
+    if not whole_disks:
+        return 1
+    count = 0
+    for p in inventory:
+        if p.get("DeviceIdentifier") not in whole_disks:
+            continue
+        parts = p.get("Partitions") or []
+        if any(
+            str(part.get("VolumeName") or "").upper() != "PMHOME"
+            and int(part.get("Size") or 0) > 100 * 1024 * 1024
+            for part in parts
+        ):
+            count += 1
+    return max(1, count)
+
+
 def volume(path, inspect=False):
     root = Path(path)
     require(
@@ -123,6 +329,27 @@ def volume(path, inspect=False):
             and (d.get("RemovableMedia") or d.get("Removable")) and not d.get("SolidState")
             and len(physical.get("Partitions", [])) <= 1
             and (root / "DCIM").is_dir() and not (root / "DCIM").is_symlink())
+    usb_map = _usb_storage_map()
+    usb_info = usb_map.get(d["DeviceIdentifier"]) or usb_map.get(d.get("ParentWholeDisk") or "")
+    camera = ""
+    if usb_info and usb_info.get("is_camera_usb"):
+        prod = str(usb_info.get("product") or "").strip()
+        if prod and prod.lower() not in _GENERIC_USB_PRODUCTS:
+            camera = prod
+    if not camera and (
+        card
+        or ((root / "DCIM").is_dir() and not (root / "DCIM").is_symlink())
+        or ((root / "PRIVATE").is_dir() and not (root / "PRIVATE").is_symlink())
+    ):
+        camera = _peek_camera_model(root)
+    if card and usb_info and usb_info.get("is_camera_usb"):
+        usb_group = usb_info["usb_id"]
+        lun = int(usb_info.get("lun") or 0)
+        expected_slots = _count_expected_camera_slots(usb_info, inventory)
+    else:
+        usb_group = ""
+        lun = 0
+        expected_slots = 1
     return dict(
         path=path,
         card=bool(card),
@@ -131,6 +358,10 @@ def volume(path, inspect=False):
         dev=root.stat().st_dev,
         writable=bool(identity and d.get("WritableVolume", d.get("Writable"))),
         name=d.get("VolumeName") or root.name,
+        camera=camera,
+        usb_group=usb_group,
+        lun=lun,
+        expected_slots=expected_slots,
     )
 
 
@@ -149,10 +380,36 @@ def leaf(n):
     return n
 
 
+def _slots(v):
+    slots = v.get("slots")
+    return slots if isinstance(slots, list) and slots else [v]
+
+
+def _is_multi(v):
+    return isinstance(v.get("slots"), list) and len(v["slots"]) > 1
+
+
+def _slot_for(v, f):
+    slots = _slots(v)
+    idx = f.get("slot")
+    if isinstance(idx, int) and 0 <= idx < len(slots):
+        return slots[idx]
+    return slots[0]
+
+
+def _disk_rel(f):
+    return f.get("disk_rel") or f["rel"]
+
+
+def _file_path(v, f):
+    return Path(_slot_for(v, f)["path"]) / _disk_rel(f)
+
+
 @contextlib.contextmanager
 def parent(vol, f):
-    parts = f["rel"].split("/")
-    fd = os.open(vol["path"], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    slot = _slot_for(vol, f)
+    parts = _disk_rel(f).split("/")
+    fd = os.open(slot["path"], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         for p in parts[:-1]:
             n = os.open(leaf(p), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
@@ -160,7 +417,7 @@ def parent(vol, f):
             fd = n
         name = leaf(parts[-1])
         require(
-            os.fstat(fd).st_dev == vol["dev"] == f["sig"][0]
+            os.fstat(fd).st_dev == slot["dev"] == f["sig"][0]
             and stamp(os.stat(name, dir_fd=fd, follow_symlinks=False)) == f["sig"],
             "Source changed: " + name,
         )
@@ -850,79 +1107,86 @@ def ext(path):
 
 
 def media_entries(v):
-    root = Path(v["path"])
     allfiles = {}
     held = []
     bad = set()
+    multi = _is_multi(v)
 
     def error(e):
         raise e
 
-    for path, dirs, names in os.walk(root, onerror=error, followlinks=False):
-        if CAMERA_ONLY and Path(path) == root:
-            dirs[:] = [d for d in dirs if d.casefold() in {"dcim", "private"}]
-            names = []
-        dirs[:] = [
-            d
-            for d in dirs
-            if not d.startswith(".")
-            and not d.startswith("MC-Recovery-")
-            and not re.search(r"[\x00-\x1f]", d)
-            and d.casefold()
-            not in (
-                "system volume information",
-                "$recycle.bin",
-                "backups.backupdb",
-                "avf_info",
-                "node_modules",
-                "found.000",
-            )
-            and not d.lower().endswith(
-                (
-                    ".app",
-                    ".photoslibrary",
-                    ".photolibrary",
-                    ".sparsebundle",
-                    ".bundle",
-                    ".backupbundle",
-                    ".fcpbundle",
-                    ".lrdata",
-                    ".framework",
+    for idx, slot in enumerate(_slots(v)):
+        root = Path(slot["path"])
+        prefix = f"Slot {idx + 1}/" if multi else ""
+        for path, dirs, names in os.walk(root, onerror=error, followlinks=False):
+            if CAMERA_ONLY and Path(path) == root:
+                dirs[:] = [d for d in dirs if d.casefold() in {"dcim", "private"}]
+                names = []
+            dirs[:] = [
+                d
+                for d in dirs
+                if not d.startswith(".")
+                and not d.startswith("MC-Recovery-")
+                and not re.search(r"[\x00-\x1f]", d)
+                and d.casefold()
+                not in (
+                    "system volume information",
+                    "$recycle.bin",
+                    "backups.backupdb",
+                    "avf_info",
+                    "node_modules",
+                    "found.000",
                 )
-            )
-            and not (Path(path) / d).is_symlink()
-            and (Path(path) / d).stat().st_dev == v["dev"]
-        ]
-        for n in names:
-            if n.startswith("."):
-                continue
-            p = Path(path) / n
-            if ext(p) not in PHOTO | VIDEO | SIDE | {
-                "wav",
-                "aae",
-                "mdt",
-                "rsv",
-                "cpi",
-                "mpl",
-                "moi",
-                "mod",
-                "clp",
-                "ppn",
-            }:
-                continue
-            if re.search(r"[\x00-\x1f]", n):
-                bad.add(str(p.relative_to(root)).casefold())
-                held.append(repr(n) + " (unsupported name)")
-                continue
-            s = p.lstat()
-            if s.st_dev != v["dev"] or not stat.S_ISREG(s.st_mode) or not s.st_size or s.st_nlink != 1:
-                bad.add(str(p.relative_to(root)).casefold())
-                held.append(n + " (empty or linked)")
-                continue
-            rel = str(p.relative_to(root))
-            if rel.casefold() in allfiles:
-                raise Problem("Ambiguous case variants: " + rel)
-            allfiles[rel.casefold()] = dict(rel=rel, sig=stamp(s))
+                and not d.lower().endswith(
+                    (
+                        ".app",
+                        ".photoslibrary",
+                        ".photolibrary",
+                        ".sparsebundle",
+                        ".bundle",
+                        ".backupbundle",
+                        ".fcpbundle",
+                        ".lrdata",
+                        ".framework",
+                    )
+                )
+                and not (Path(path) / d).is_symlink()
+                and (Path(path) / d).stat().st_dev == slot["dev"]
+            ]
+            for n in names:
+                if n.startswith("."):
+                    continue
+                p = Path(path) / n
+                if ext(p) not in PHOTO | VIDEO | SIDE | {
+                    "wav",
+                    "aae",
+                    "mdt",
+                    "rsv",
+                    "cpi",
+                    "mpl",
+                    "moi",
+                    "mod",
+                    "clp",
+                    "ppn",
+                }:
+                    continue
+                disk_rel = str(p.relative_to(root))
+                rel = prefix + disk_rel
+                if re.search(r"[\x00-\x1f]", n):
+                    bad.add(rel.casefold())
+                    held.append(prefix + repr(n) + " (unsupported name)")
+                    continue
+                s = p.lstat()
+                if s.st_dev != slot["dev"] or not stat.S_ISREG(s.st_mode) or not s.st_size or s.st_nlink != 1:
+                    bad.add(rel.casefold())
+                    held.append(prefix + n + " (empty or linked)")
+                    continue
+                if rel.casefold() in allfiles:
+                    raise Problem("Ambiguous case variants: " + rel)
+                if multi:
+                    allfiles[rel.casefold()] = dict(rel=rel, disk_rel=disk_rel, slot=idx, sig=stamp(s))
+                else:
+                    allfiles[rel.casefold()] = dict(rel=disk_rel, sig=stamp(s))
     return allfiles, bad, held
 
 
@@ -940,7 +1204,6 @@ def check_entries(doc):
 
 
 def inventory(v):
-    root = Path(v["path"])
     allfiles, bad, held = media_entries(v)
     video_keys = []
     photo_keys = []
@@ -1016,7 +1279,7 @@ def inventory(v):
     if photo_keys:
         emit(event="progress", phase="Reading capture dates", file="", fraction=0.0)
         if len(photo_keys) == 1:
-            p = root / allfiles[photo_keys[0]]["rel"]
+            p = _file_path(v, allfiles[photo_keys[0]])
             parsed = fast_photo_meta(p)
             if parsed is not None:
                 meta_by_path[str(p)] = parsed
@@ -1026,11 +1289,11 @@ def inventory(v):
         else:
             pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(photo_keys)))
             try:
-                futs = {pool.submit(fast_photo_meta, root / allfiles[k]["rel"]): k for k in photo_keys}
+                futs = {pool.submit(fast_photo_meta, _file_path(v, allfiles[k])): k for k in photo_keys}
                 scanned_fast = 0
                 for fut in concurrent.futures.as_completed(futs):
                     k = futs[fut]
-                    p = root / allfiles[k]["rel"]
+                    p = _file_path(v, allfiles[k])
                     parsed = fut.result()
                     if parsed is not None:
                         meta_by_path[str(p)] = parsed
@@ -1063,13 +1326,13 @@ def inventory(v):
                     file="",
                     fraction=done_count / max(1, total_candidates),
                 )
-                meta_by_path.update(metadata([str(root / allfiles[k]["rel"]) for k in batches[0]]))
+                meta_by_path.update(metadata([str(_file_path(v, allfiles[k])) for k in batches[0]]))
             else:
                 pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(batches)))
                 try:
                     futures = {
                         pool.submit(
-                            lambda b: dict(metadata([str(root / allfiles[k]["rel"]) for k in b])),
+                            lambda b: dict(metadata([str(_file_path(v, allfiles[k])) for k in b])),
                             batch,
                         ): idx
                         for idx, batch in enumerate(batches)
@@ -1094,7 +1357,7 @@ def inventory(v):
     model = ""
     for k in video_keys + photo_keys:
         f = allfiles[k]
-        p = root / f["rel"]
+        p = _file_path(v, f)
         kind = "video" if ext(p) in VIDEO else "photo"
         meta = meta_by_path.get(str(p), {})
         model = model or field(meta, "DeviceModelName") or field(meta, "Model")
@@ -1119,7 +1382,7 @@ def inventory(v):
             try:
                 for sc in sidecars:
                     if sc["rel"].lower().endswith("m01.xml"):
-                        xml_date, camera = sonyxml(root / sc["rel"], meta)
+                        xml_date, camera = sonyxml(_file_path(v, sc), meta)
                         model = model or camera
             except (ET.ParseError, Problem) as e:
                 held.append(f["rel"] + " (check camera XML)")
@@ -1140,6 +1403,7 @@ def inventory(v):
             else "raw"
         )
         output.append(dict(kind=kind, day=date, category=cat, files=[f] + sidecars))
+    model = model or v.get("camera", "")
     return dict(vol=v, groups=output, held=held, model=model, fingerprint=fingerprint(allfiles, bad))
 
 
@@ -1179,69 +1443,253 @@ def _byte_batches(items, size_fn, max_count=HASH_BATCH_COUNT, max_bytes=HASH_BAT
 
 
 _RECEIPT_CACHE = {}
+_CARD_MANIFEST_NAME = ".move-copy-manifest.json"
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
-def _load_receipt_index(vol_uuid):
-    """Map (vol_uuid, rel, size, mtime_ns, quick) -> sha256 from recent card-full verified local receipts."""
-    if not vol_uuid:
-        return {}
-    try:
-        receipt_dir = Path.home() / "Library/Application Support/Move & Copy/Receipts"
-        if not receipt_dir.is_dir():
-            return {}
-        dir_mtime = receipt_dir.stat().st_mtime_ns
-        srv_name = server_name()
-        cache_key = (vol_uuid, srv_name, REMOTE, SORTED, dir_mtime)
-        if cache_key in _RECEIPT_CACHE:
-            return _RECEIPT_CACHE[cache_key]
-        files = sorted(
-            receipt_dir.glob("*.jsonl"),
-            key=lambda p: p.stat().st_mtime_ns if p.exists() else 0,
-            reverse=True,
-        )[:50]
-    except OSError:
+def _load_card_manifests(slots):
+    """Load portable per-card import manifests written during Copy (ignored if missing or wiped)."""
+    if os.getenv("MC_CARD_MANIFEST", "1") == "0":
         return {}
     index = {}
-    for path in files:
+    srv_name = server_name()
+    for slot in slots or []:
+        slot_uuid = slot.get("uuid") or ""
+        slot_path = slot.get("path") or ""
+        if not slot_uuid or not slot_path:
+            continue
+        mp = Path(slot_path) / _CARD_MANIFEST_NAME
         try:
-            lines = path.read_text(encoding="utf8").splitlines()
-            if len(lines) < 2:
+            st = mp.lstat()
+            if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 16 * 1024 * 1024:
                 continue
-            header = json.loads(lines[0])
-            tail = json.loads(lines[-1])
+            data = json.loads(mp.read_text(encoding="utf8"))
             if (
-                not tail.get("complete")
-                or header.get("library") != REMOTE
-                or header.get("server") != srv_name
-                or header.get("sorted") != SORTED
+                not isinstance(data, dict)
+                or data.get("version") != 1
+                or data.get("server") != srv_name
+                or data.get("library") != REMOTE
+                or data.get("sorted") != SORTED
+                or data.get("vol") != slot_uuid
             ):
                 continue
+            entries = data.get("entries")
+            if not isinstance(entries, dict):
+                continue
+            for disk_rel, item in entries.items():
+                if not isinstance(disk_rel, str) or not isinstance(item, dict):
+                    continue
+                sz = item.get("size")
+                mt = item.get("mtime_ns")
+                q = item.get("quick")
+                sha = item.get("sha256")
+                if (
+                    isinstance(sz, int)
+                    and sz > 0
+                    and isinstance(mt, int)
+                    and isinstance(q, str)
+                    and _HEX64_RE.match(q)
+                    and isinstance(sha, str)
+                    and _HEX64_RE.match(sha)
+                ):
+                    index[(slot_uuid, disk_rel, sz, mt, q)] = sha
         except Exception:
             continue
-        for raw in lines[1:-1]:
-            try:
-                row = json.loads(raw)
-                if not isinstance(row, dict) or row.get("source") != "card-full":
-                    continue
-                sig = row.get("sig")
-                sha = row.get("sha256")
-                if (
-                    isinstance(row.get("verified"), str)
-                    and row.get("vol") == vol_uuid
-                    and isinstance(row.get("quick"), str)
-                    and len(row["quick"]) == 64
-                    and isinstance(sig, list)
-                    and len(sig) >= 4
-                    and isinstance(sha, str)
-                    and re.fullmatch(r"[0-9a-f]{64}", sha)
-                ):
-                    key = (vol_uuid, row["verified"], sig[2], sig[3], row["quick"])
-                    index.setdefault(key, sha)
-            except Exception:
-                continue
-    _RECEIPT_CACHE.clear()
-    _RECEIPT_CACHE[cache_key] = index
     return index
+
+
+def _write_card_manifests(v, files):
+    """Best-effort atomic write of portable per-card import manifest after a completed Copy."""
+    if os.getenv("MC_CARD_MANIFEST", "1") == "0":
+        return
+    srv_name = server_name()
+    slots = _slots(v)
+    by_slot = defaultdict(list)
+    for f in files:
+        by_slot[f.get("slot", 0)].append(f)
+    for idx, slot in enumerate(slots):
+        slot_uuid = slot.get("uuid") or ""
+        slot_path = slot.get("path") or ""
+        if not slot.get("writable") or not slot_uuid or not slot_path:
+            continue
+        slot_files = by_slot.get(idx, [])
+        if not slot_files:
+            continue
+        mp = Path(slot_path) / _CARD_MANIFEST_NAME
+        tmp = Path(slot_path) / (_CARD_MANIFEST_NAME + ".tmp")
+        entries = {}
+        try:
+            if mp.is_file() and not mp.is_symlink() and mp.stat().st_size <= 16 * 1024 * 1024:
+                prev = json.loads(mp.read_text(encoding="utf8"))
+                if (
+                    isinstance(prev, dict)
+                    and prev.get("version") == 1
+                    and prev.get("server") == srv_name
+                    and prev.get("library") == REMOTE
+                    and prev.get("sorted") == SORTED
+                    and prev.get("vol") == slot_uuid
+                    and isinstance(prev.get("entries"), dict)
+                ):
+                    for k, item in prev["entries"].items():
+                        if isinstance(k, str) and isinstance(item, dict) and (Path(slot_path) / k).is_file():
+                            entries[k] = item
+        except Exception:
+            entries = {}
+        updated = False
+        now_str = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        for f in slot_files:
+            sha = f.get("hash") or ""
+            q = f.get("quick") or ""
+            dest = f.get("dest") or ""
+            if _HEX64_RE.match(sha) and _HEX64_RE.match(q) and dest:
+                entries[_disk_rel(f)] = {
+                    "size": int(f["sig"][2]),
+                    "mtime_ns": int(f["sig"][3]),
+                    "quick": q,
+                    "sha256": sha,
+                    "dest": dest,
+                    "verified_at": now_str,
+                }
+                updated = True
+        if not updated:
+            continue
+        payload = {
+            "version": 1,
+            "server": srv_name,
+            "library": REMOTE,
+            "sorted": SORTED,
+            "vol": slot_uuid,
+            "updated": now_str,
+            "entries": entries,
+        }
+        try:
+            tmp.write_text(json.dumps(payload, separators=(",", ":"), ensure_ascii=True), encoding="utf8")
+            os.replace(tmp, mp)
+        except OSError:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _prune_card_manifests(v, removed_files):
+    """Remove deleted entries from per-card manifests after Move (unlink manifest when empty)."""
+    if not removed_files:
+        return
+    slots = _slots(v)
+    by_slot = defaultdict(set)
+    for f in removed_files:
+        by_slot[f.get("slot", 0)].add(_disk_rel(f))
+    for idx, slot in enumerate(slots):
+        slot_path = slot.get("path") or ""
+        slot_uuid = slot.get("uuid") or ""
+        if not slot.get("writable") or not slot_path or not slot_uuid:
+            continue
+        removed_rels = by_slot.get(idx)
+        if not removed_rels:
+            continue
+        mp = Path(slot_path) / _CARD_MANIFEST_NAME
+        if not mp.is_file() or mp.is_symlink():
+            continue
+        try:
+            data = json.loads(mp.read_text(encoding="utf8"))
+            if not isinstance(data, dict) or data.get("vol") != slot_uuid:
+                continue
+            entries = data.get("entries")
+            if not isinstance(entries, dict):
+                continue
+            for rel in removed_rels:
+                entries.pop(rel, None)
+            if not entries:
+                mp.unlink(missing_ok=True)
+            else:
+                data["updated"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                tmp = Path(slot_path) / (_CARD_MANIFEST_NAME + ".tmp")
+                tmp.write_text(json.dumps(data, separators=(",", ":"), ensure_ascii=True), encoding="utf8")
+                os.replace(tmp, mp)
+        except Exception:
+            pass
+
+
+def _load_receipt_index(vol_uuids, slots=None):
+    """Return (exact_index, legacy_index) from completed local receipts and portable card manifests."""
+    if isinstance(vol_uuids, str):
+        uuid_set = frozenset([vol_uuids]) if vol_uuids else frozenset()
+    else:
+        uuid_set = frozenset(u for u in vol_uuids if isinstance(u, str) and u)
+    card_exact = _load_card_manifests(slots) if slots else {}
+    exact_index = {}
+    legacy_index = {}
+    if uuid_set:
+        try:
+            receipt_dir = Path.home() / "Library/Application Support/Move & Copy/Receipts"
+            if receipt_dir.is_dir():
+                dir_mtime = receipt_dir.stat().st_mtime_ns
+                srv_name = server_name()
+                cache_key = (tuple(sorted(uuid_set)), srv_name, REMOTE, SORTED, dir_mtime)
+                if cache_key in _RECEIPT_CACHE:
+                    exact_index, legacy_index = _RECEIPT_CACHE[cache_key]
+                else:
+                    files = sorted(
+                        receipt_dir.glob("*.jsonl"),
+                        key=lambda p: p.stat().st_mtime_ns if p.exists() else 0,
+                        reverse=True,
+                    )[:50]
+                    built_exact = {}
+                    built_legacy = {}
+                    for path in files:
+                        try:
+                            lines = path.read_text(encoding="utf8").splitlines()
+                            if len(lines) < 2:
+                                continue
+                            header = json.loads(lines[0])
+                            tail = json.loads(lines[-1])
+                            if (
+                                not tail.get("complete")
+                                or header.get("library") != REMOTE
+                                or header.get("server") != srv_name
+                                or header.get("sorted") != SORTED
+                            ):
+                                continue
+                        except Exception:
+                            continue
+                        for raw in lines[1:-1]:
+                            try:
+                                row = json.loads(raw)
+                                if not isinstance(row, dict):
+                                    continue
+                                ver = row.get("verified")
+                                sha = row.get("sha256")
+                                if not isinstance(ver, str) or not isinstance(sha, str) or not _HEX64_RE.match(sha):
+                                    continue
+                                sig = row.get("sig")
+                                row_vol = row.get("vol")
+                                q = row.get("quick")
+                                if (
+                                    row.get("source") == "card-full"
+                                    and row_vol in uuid_set
+                                    and isinstance(q, str)
+                                    and _HEX64_RE.match(q)
+                                    and isinstance(sig, list)
+                                    and len(sig) >= 4
+                                ):
+                                    built_exact.setdefault((row_vol, ver, sig[2], sig[3], q), sha)
+                                dest = row.get("path")
+                                if isinstance(dest, str) and dest and row.get("source") in (None, "card-full", "hint"):
+                                    built_legacy.setdefault((ver, dest), sha)
+                            except Exception:
+                                continue
+                    _RECEIPT_CACHE.clear()
+                    _RECEIPT_CACHE[cache_key] = (built_exact, built_legacy)
+                    exact_index, legacy_index = built_exact, built_legacy
+        except OSError:
+            pass
+    if card_exact:
+        merged = dict(exact_index)
+        for k, sha in card_exact.items():
+            merged.setdefault(k, sha)
+        return merged, legacy_index
+    return exact_index, legacy_index
 
 
 def _filter_opts(index, f, kind, day=None):
@@ -1407,17 +1855,25 @@ def match_batch(server, index, v, items, kind, phase, allow_hints=True, quick_on
         )
 
     if quick_only:
-        receipt_hints = _load_receipt_index(v.get("uuid", "")) if allow_hints else {}
+        receipt_hints, legacy_hints = (
+            _load_receipt_index([s.get("uuid", "") for s in _slots(v)], _slots(v))
+            if allow_hints
+            else ({}, {})
+        )
         matches = {}
         for f, day, opts in candidates:
             if not opts:
                 continue
             matched = pick_best_path(f, day, opts)
             if matched is not None:
-                if not f.get("hash") and f.get("quick") and receipt_hints:
-                    key = (v.get("uuid", ""), f["rel"], f["sig"][2], f["sig"][3], f["quick"])
+                if not f.get("hash") and f.get("quick"):
+                    slot_uuid = _slot_for(v, f).get("uuid", "")
+                    key = (slot_uuid, _disk_rel(f), f["sig"][2], f["sig"][3], f["quick"])
                     if key in receipt_hints:
                         f["hash"] = receipt_hints[key]
+                        f["fromReceipt"] = True
+                    elif (_disk_rel(f), matched) in legacy_hints:
+                        f["hash"] = legacy_hints[(_disk_rel(f), matched)]
                         f["fromReceipt"] = True
                 matches[f["rel"]] = matched
         return matches
@@ -1426,13 +1882,24 @@ def match_batch(server, index, v, items, kind, phase, allow_hints=True, quick_on
     need_full = [(f, day, opts) for f, day, opts in candidates if opts]
     matches = {}
     if need_full:
-        receipt_hints = _load_receipt_index(v.get("uuid", "")) if allow_hints else {}
+        receipt_hints, legacy_hints = (
+            _load_receipt_index([s.get("uuid", "") for s in _slots(v)], _slots(v))
+            if allow_hints
+            else ({}, {})
+        )
         hinted = {}
-        for f, _, _ in need_full:
-            if not f.get("hash") and f.get("quick") and receipt_hints:
-                key = (v.get("uuid", ""), f["rel"], f["sig"][2], f["sig"][3], f["quick"])
+        for f, _, opts in need_full:
+            if not f.get("hash") and f.get("quick"):
+                slot_uuid = _slot_for(v, f).get("uuid", "")
+                key = (slot_uuid, _disk_rel(f), f["sig"][2], f["sig"][3], f["quick"])
                 if key in receipt_hints:
                     hinted[f["rel"]] = receipt_hints[key]
+                elif legacy_hints:
+                    drel = _disk_rel(f)
+                    for opt in opts:
+                        if (drel, opt) in legacy_hints:
+                            hinted[f["rel"]] = legacy_hints[(drel, opt)]
+                            break
 
         path_sizes = {}
         for f, _, opts in need_full:
@@ -1769,11 +2236,20 @@ class Meter:
                     self.last = now
 
 
+def _strip_expected_slots(d):
+    return {k: val for k, val in d.items() if k != "expected_slots"}
+
+
 def checkpoint(v):
-    require(volume(v["path"]) == v, "The device changed. Reconnect it and scan again.")
+    for slot in _slots(v):
+        cur = volume(slot["path"])
+        require(
+            _strip_expected_slots(cur) == _strip_expected_slots(slot),
+            "The device changed. Reconnect it and scan again.",
+        )
 
 
-def makeplan(doc, groups, s, allow_hints=False, fresh_reads=False, quick_existing=False):
+def makeplan(doc, groups, s, allow_hints=False, fresh_reads=False, quick_existing=False, fast_video_move=False):
     v = doc["vol"]
     photo_groups = [g for g in groups if g["kind"] == "photo"]
     video_groups = [g for g in groups if g["kind"] == "video"]
@@ -1781,6 +2257,11 @@ def makeplan(doc, groups, s, allow_hints=False, fresh_reads=False, quick_existin
         require(not doc.get("videoError"), doc.get("videoError"))
     ix = s.call("index", list({g["files"][0]["sig"][2] for g in photo_groups})) if photo_groups else {}
     inbox_names = s.call("listdir", INBOX) if photo_groups else {}
+    exact_hints, legacy_hints = (
+        _load_receipt_index([sl.get("uuid", "") for sl in _slots(v)], _slots(v))
+        if (allow_hints and video_groups and not quick_existing)
+        else ({}, {})
+    )
 
     # Validate every source file before touching destinations.
     seen = set()
@@ -1792,10 +2273,13 @@ def makeplan(doc, groups, s, allow_hints=False, fresh_reads=False, quick_existin
                 pass
             require(f["rel"] not in seen, "Ambiguous source files")
             seen.add(f["rel"])
-            # Receipt hints are preview-only; Move also requires a fresh full card read in this session.
+            # Clear stale preview hashes so Move always re-validates hints live against card + server.
             if (not allow_hints and f.get("fromReceipt")) or fresh_reads:
                 f.pop("hash", None)
                 f.pop("fromReceipt", None)
+                f.pop("_verify_quick", None)
+                f.pop("_quick_video_move", None)
+                f.pop("_quick_source", None)
             if g["kind"] == "video":
                 require(
                     f.get("dest") == target(g) + "/" + display(f)
@@ -1809,7 +2293,22 @@ def makeplan(doc, groups, s, allow_hints=False, fresh_reads=False, quick_existin
                     if quick_existing and not f.get("hash"):
                         f["quick"] = f.get("quick") or quickread(v, f)
                     elif not f.get("hash"):
-                        f["hash"] = readfile(v, f, nocache=f["sig"][2] >= CHUNK, capture_quick=True)
+                        f["quick"] = f.get("quick") or quickread(v, f)
+                        hint_sha = None
+                        if allow_hints:
+                            slot_uuid = _slot_for(v, f).get("uuid", "")
+                            drel = _disk_rel(f)
+                            hint_sha = exact_hints.get(
+                                (slot_uuid, drel, f["sig"][2], f["sig"][3], f["quick"])
+                            ) or legacy_hints.get((drel, f["dest"]))
+                        if hint_sha:
+                            f["hash"] = hint_sha
+                            f["fromReceipt"] = True
+                            f["_verify_quick"] = True
+                        elif fast_video_move and f["sig"][2] > QUICK_CHUNK * 3:
+                            f["_quick_video_move"] = True
+                        else:
+                            f["hash"] = readfile(v, f, nocache=f["sig"][2] >= CHUNK, capture_quick=True)
                     existing_video_files.append(f)
                 else:
                     dest_parent = f["dest"].rsplit("/", 1)[0]
@@ -1842,15 +2341,53 @@ def makeplan(doc, groups, s, allow_hints=False, fresh_reads=False, quick_existin
                         f"Video changed on {server_name()}. Scan again.",
                     )
         else:
-            vhmap = {}
-            for batch in _byte_batches(existing_video_files, lambda item: item["sig"][2]):
-                vhmap.update(s.call("hash_many", [item["dest"] for item in batch], False))
-            for f in existing_video_files:
-                entry = vhmap.get(f["dest"])
-                require(
-                    f.get("hash") and entry and entry[0] == f["hash"],
-                    f"Video changed on {server_name()}. Scan again.",
-                )
+            q_check = [f for f in existing_video_files if f.get("_verify_quick") or f.get("_quick_video_move")]
+            if q_check:
+                vqmap = {}
+                q_paths = [item["dest"] for item in q_check]
+                for i in range(0, len(q_paths), 64):
+                    vqmap.update(s.call("quick_many", q_paths[i : i + 64]))
+                for f in q_check:
+                    entry = vqmap.get(f["dest"])
+                    require(
+                        f.get("quick") and entry and entry[0] == f["quick"] and entry[1][2] == f["sig"][2],
+                        f"Video changed on {server_name()}. Scan again.",
+                    )
+            h_verify = [f for f in existing_video_files if f.get("hash")]
+            if h_verify:
+                vhmap = {}
+                for batch in _byte_batches(h_verify, lambda item: item["sig"][2]):
+                    vhmap.update(s.call("hash_many", [item["dest"] for item in batch], False))
+                for f in h_verify:
+                    entry = vhmap.get(f["dest"])
+                    if entry and entry[0] == f["hash"]:
+                        continue
+                    if f.get("fromReceipt"):
+                        # Hint went stale on server; fall back cleanly to full card read.
+                        f.pop("fromReceipt", None)
+                        f.pop("_verify_quick", None)
+                        f["hash"] = readfile(v, f, nocache=f["sig"][2] >= CHUNK, capture_quick=True)
+                        require(
+                            entry and entry[0] == f["hash"],
+                            f"Video changed on {server_name()}. Scan again.",
+                        )
+                    else:
+                        raise Problem(f"Video changed on {server_name()}. Scan again.")
+            qv_need = [f for f in existing_video_files if f.get("_quick_video_move") and not f.get("hash")]
+            if qv_need:
+                qvmap = {}
+                for batch in _byte_batches(qv_need, lambda item: item["sig"][2]):
+                    qvmap.update(s.call("hash_many", [item["dest"] for item in batch], True))
+                for f in qv_need:
+                    entry = qvmap.get(f["dest"])
+                    require(
+                        entry and _HEX64_RE.match(entry[0]) and entry[1][2] == f["sig"][2],
+                        f"Video changed on {server_name()}. Scan again.",
+                    )
+                    f["hash"] = entry[0]
+                    f["_verified_entry"] = entry
+                    f["_quick_source"] = "quick-video"
+                    f.pop("_quick_video_move", None)
     for g in video_groups:
         for f in g["files"]:
             if not f["exists"]:
@@ -2053,6 +2590,7 @@ def _close_stage(fd, staging, stagefd):
 
 def retire(v, f, log, live_check, stage=None):
     """Claim a source entry before unlinking. Never unlink at a reusable camera filename."""
+    slot = _slot_for(v, f)
     with parent(v, f) as (fd, name):
         with os.fdopen(
             os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb"
@@ -2068,12 +2606,12 @@ def retire(v, f, log, live_check, stage=None):
             else:
                 staging, stagefd = stage
             leafname = uuid.uuid4().hex + "-" + name if len(name.encode()) < 200 else uuid.uuid4().hex
-            location = str(Path(f["rel"]).parent / staging / leafname)
+            location = str(Path(_disk_rel(f)).parent / staging / leafname)
             record(log, claim=f["rel"], recovery=location)
             moved = False
             try:
                 require(
-                    os.fstat(stagefd).st_dev == v["dev"] and not _visible_entries(stagefd),
+                    os.fstat(stagefd).st_dev == slot["dev"] and not _visible_entries(stagefd),
                     "Unexpected cleanup directory",
                 )
                 require(
@@ -2123,9 +2661,9 @@ def transfer(doc, mode, move, s, receipt, authorize, timeout=480):
     v = doc["vol"]
     checkpoint(v)
     require(mode in ("photo", "video", "both"), "Invalid media type")
-    require(v.get("uuid") or not move, "Drive has no stable identifier. Choose Copy instead.")
+    require(all(sl.get("uuid") for sl in _slots(v)) or not move, "Drive has no stable identifier. Choose Copy instead.")
     groups = [g for g in doc["groups"] if mode == "both" or g["kind"] == mode]
-    require(groups and (not move or v["writable"]), "No eligible files or read-only storage")
+    require(groups and (not move or all(sl.get("writable") for sl in _slots(v))), "No eligible files or read-only storage")
     entries, bad = check_entries(doc)
     files = list(walkgroups(groups))
     require(
@@ -2136,7 +2674,16 @@ def transfer(doc, mode, move, s, receipt, authorize, timeout=480):
         for f in files:
             removable(v, f)
     s.call("lock")
-    makeplan(doc, groups, s, allow_hints=False, fresh_reads=move, quick_existing=(not move))
+    fast_video_move = os.getenv("MC_FAST_VIDEO_MOVE", "0") == "1"
+    makeplan(
+        doc,
+        groups,
+        s,
+        allow_hints=move,
+        fresh_reads=move,
+        quick_existing=(not move),
+        fast_video_move=(move and fast_video_move),
+    )
     copies = [f for f in files if not f["exists"]]
     require(
         len(copies) == len({f["dest"].casefold() for f in copies}), "Two new files share a destination"
@@ -2159,7 +2706,7 @@ def transfer(doc, mode, move, s, receipt, authorize, timeout=480):
         s._stats = io_stats
     with open(receipt, "x", encoding="utf8") as log:
         header_kw = dict(
-            device=v["name"],
+            device=v.get("camera") or v["name"],
             model=doc.get("model", ""),
             library=REMOTE, sorted=SORTED, clips=CLIPS, prepare=prepare,
             server=server_name(),
@@ -2167,6 +2714,8 @@ def transfer(doc, mode, move, s, receipt, authorize, timeout=480):
             selection=mode,
             count=len(files),
         )
+        if _is_multi(v):
+            header_kw["slots"] = len(_slots(v))
         if move:
             header_kw["recheck"] = recheck_move
         record(log, **header_kw)
@@ -2306,6 +2855,10 @@ def transfer(doc, mode, move, s, receipt, authorize, timeout=480):
                         with recheck_meter.lock:
                             recheck_meter.name = display(f)
                         recheck_meter.report(force=True)
+                        if f.get("fromReceipt") or f.get("_quick_source") == "quick-video":
+                            q = quickread(v, f)
+                            require(q == f.get("quick"), "Original changed. No files removed.")
+                            continue
                         h = readfile(
                             v,
                             f,
@@ -2357,12 +2910,12 @@ def transfer(doc, mode, move, s, receipt, authorize, timeout=480):
                         record(
                             log,
                             sync=(verified_so_far % 16 == 0 or verified_so_far == len(files)),
-                            skipped_existing=f["rel"],
+                            skipped_existing=_disk_rel(f),
                             path=f["dest"],
                             quick=f["quick"],
                             existing=True,
                             source="quick",
-                            vol=v.get("uuid", ""),
+                            vol=_slot_for(v, f).get("uuid", ""),
                             sig=f["sig"],
                         )
                         continue
@@ -2373,12 +2926,12 @@ def transfer(doc, mode, move, s, receipt, authorize, timeout=480):
                     checked.append([f["dest"], meta])
                     verified_so_far += 1
                     row_kw = dict(
-                        verified=f["rel"],
+                        verified=_disk_rel(f),
                         path=f["dest"],
                         sha256=h,
                         existing=f["exists"],
-                        source="hint" if f.get("fromReceipt") else "card-full",
-                        vol=v.get("uuid", ""),
+                        source=f.get("_quick_source") or ("hint" if f.get("fromReceipt") else "card-full"),
+                        vol=_slot_for(v, f).get("uuid", ""),
                         sig=f["sig"],
                     )
                     if f.get("quick"):
@@ -2440,13 +2993,15 @@ def transfer(doc, mode, move, s, receipt, authorize, timeout=480):
                         removable(v, entry)
                     removable(v, f)
                     n = display(f)
-                    parent_rel = str(Path(f["rel"]).parent)
-                    if parent_rel not in stages:
+                    slot = _slot_for(v, f)
+                    disk_parent_rel = str(Path(_disk_rel(f)).parent)
+                    stage_key = (f.get("slot", 0), disk_parent_rel)
+                    if stage_key not in stages:
                         if len(stages) >= 32:
                             old_key = next(iter(stages))
                             _close_stage(*stages.pop(old_key))
-                        stages[parent_rel] = _open_stage(v, parent_rel)
-                    _, staging_name, stagefd = stages[parent_rel]
+                        stages[stage_key] = _open_stage(slot, disk_parent_rel)
+                    _, staging_name, stagefd = stages[stage_key]
 
                     def live_check():
                         require(
@@ -2469,6 +3024,10 @@ def transfer(doc, mode, move, s, receipt, authorize, timeout=480):
                     _close_stage(pfd, sname, sfd)
         elapsed_secs = round(time.monotonic() - transfer_start, 1)
         record(log, complete=True, removed=removed, bytes=copied_bytes, elapsed=elapsed_secs)
+    if not move:
+        _write_card_manifests(v, files)
+    elif removed > 0:
+        _prune_card_manifests(v, files)
     if prepare == "1":
         requests = {}
         for g in groups:
@@ -2548,10 +3107,37 @@ def main():
     obj = json.loads(sys.stdin.readline())
     if cmd == "eject":
         checkpoint(obj)
-        require(obj.get("card") and re.fullmatch(r"disk[0-9]+(?:s[0-9]+)?",obj["node"]),
-                "Use Finder to eject this drive.")
-        subprocess.run(["/usr/sbin/diskutil", "eject", obj["node"]], check=True,
-                       stdout=subprocess.DEVNULL, timeout=30)
+        slots = _slots(obj)
+        ejected_nodes = set()
+        for slot in slots:
+            require(
+                slot.get("card") and re.fullmatch(r"disk[0-9]+(?:s[0-9]+)?", slot["node"]),
+                "Use Finder to eject this drive.",
+            )
+            subprocess.run(["/usr/sbin/diskutil", "eject", slot["node"]], check=True,
+                           stdout=subprocess.DEVNULL, timeout=30)
+            m = re.match(r"^(disk[0-9]+)", slot["node"])
+            if m:
+                ejected_nodes.add(m.group(1))
+        usb_group = obj.get("usb_group") or ""
+        if usb_group:
+            usb_map = _usb_storage_map()
+            siblings = set()
+            for info in usb_map.values():
+                if info.get("usb_id") == usb_group:
+                    siblings.update(info.get("whole_disks") or [])
+            for whole in sorted(siblings - ejected_nodes):
+                if re.fullmatch(r"disk[0-9]+", whole):
+                    try:
+                        subprocess.run(
+                            ["/usr/sbin/diskutil", "eject", whole],
+                            check=False,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=15,
+                        )
+                    except Exception:
+                        pass
         emit(event="ejected")
         return
     if cmd == "scan":

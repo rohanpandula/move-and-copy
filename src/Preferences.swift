@@ -16,6 +16,8 @@ struct Preferences: Equatable {
     var copyOnly = false
     var confirmMove = false
     var recheckMove = true
+    var fastVideoMove = true
+    var cardManifest = true
     var sortMinutes = 8
     var graph = true
     var eta = true
@@ -56,6 +58,8 @@ struct Preferences: Equatable {
         read("copyOnly", &p.copyOnly)
         read("confirmMove", &p.confirmMove)
         read("recheckMove", &p.recheckMove)
+        read("fastVideoMove", &p.fastVideoMove)
+        read("cardManifest", &p.cardManifest)
         read("sortMinutes", &p.sortMinutes)
         read("graph", &p.graph)
         read("eta", &p.eta)
@@ -87,6 +91,7 @@ struct Preferences: Equatable {
             "clips": clips, "excluded": identifiers, "driveNames": driveNames, "media": media.rawValue,
             "scanAtLaunch": scanAtLaunch, "scanOnConnect": scanOnConnect, "cameraOnly": cameraOnly,
             "copyOnly": copyOnly, "confirmMove": confirmMove, "recheckMove": recheckMove,
+            "fastVideoMove": fastVideoMove, "cardManifest": cardManifest,
             "sortMinutes": sortMinutes,
             "repairLibrary": repairLibrary,
             "checkReplacements": checkReplacements,
@@ -103,6 +108,8 @@ struct Preferences: Equatable {
             "MC_SORTED": sorted, "MC_CLIPS": clips, "MC_EXCLUDED": identifiers,
             "MC_SORT_MINUTES": String(sortMinutes), "MC_CAMERA_ONLY": cameraOnly ? "1" : "0",
             "MC_COPY_ONLY": copyOnly ? "1" : "0", "MC_RECHECK_MOVE": recheckMove ? "1" : "0",
+            "MC_FAST_VIDEO_MOVE": fastVideoMove ? "1" : "0",
+            "MC_CARD_MANIFEST": cardManifest ? "1" : "0",
         ]
     }
 

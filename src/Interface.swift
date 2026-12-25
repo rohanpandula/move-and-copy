@@ -48,6 +48,7 @@ struct Panel: View {
                 Text(
                     quantity(m.pics.count, "photo") + " · " + quantity(m.movies.count, "video") + " · "
                         + amount(m.allBytes)
+                        + (m.slotCount(m.volume) > 1 ? " · \(m.slotCount(m.volume)) cards" : "")
                 ).note()
             }
             Spacer()
@@ -81,11 +82,17 @@ struct Panel: View {
                                 m.review(v)
                             } label: {
                                 HStack {
-                                    glyph(v.flag("card") ? "sdcard" : "externaldrive")
+                                    glyph(
+                                        !v.str("camera").isEmpty
+                                            ? "camera.fill" : (v.flag("card") ? "sdcard" : "externaldrive"))
                                     VStack(alignment: .leading, spacing: 1) {
-                                        Text(v.str("name")).lineLimit(1).truncationMode(.middle)
+                                        Text(m.deviceTitle(v)).lineLimit(1).truncationMode(.middle)
                                         if let cap = m.capacities[k], !cap.isEmpty {
-                                            Text(cap + (v.flag("card") ? " · Card" : "")).font(.system(size: 11))
+                                            Text(
+                                                cap
+                                                    + (v.flag("card") && v.str("camera").isEmpty
+                                                        ? " · Card" : "")
+                                            ).font(.system(size: 11))
                                                 .foregroundStyle(muted)
                                         }
                                     }
@@ -101,8 +108,8 @@ struct Panel: View {
                                     Image(systemName: "eject.fill").font(.system(size: 11)).foregroundStyle(muted)
                                         .frame(width: 24, height: 24)
                                         .background(Color.primary.opacity(0.06), in: Circle())
-                                }.buttonStyle(.plain).help("Eject \(v.str("name"))")
-                                    .accessibilityLabel("Eject \(v.str("name"))")
+                                }.buttonStyle(.plain).help("Eject \(m.deviceTitle(v))")
+                                    .accessibilityLabel("Eject \(m.deviceTitle(v))")
                             }
                         }.insetBox()
                     }
@@ -237,12 +244,8 @@ struct Panel: View {
                                         Text(amount(groupBytes)).font(.system(size: 11, design: .monospaced))
                                             .foregroundStyle(muted)
                                     }
-                                    if let rel = g.files.first?.str("rel"), !rel.isEmpty,
-                                        !m.volume.str("path").isEmpty
-                                    {
+                                    if let f = g.files.first, let url = m.fileURL(for: f) {
                                         Button {
-                                            let url = URL(fileURLWithPath: m.volume.str("path"))
-                                                .appendingPathComponent(rel)
                                             NSWorkspace.shared.activateFileViewerSelecting([url])
                                         } label: {
                                             Image(systemName: "magnifyingglass").font(.system(size: 10))
@@ -544,7 +547,7 @@ struct Panel: View {
                     Text(phase == "Copying" ? "Copying to \(m.prefs.serverName)" : phase)
                         .font(.system(size: 16, weight: .semibold))
                     Text(
-                        m.volume.str("name")
+                        m.title
                             + (m.screen == .transfer ? (m.moving ? " · Move" : " · Copy") : "")
                     ).note()
                 }
@@ -734,7 +737,7 @@ struct Panel: View {
                     ).note()
                 } else if !m.ejectError.isEmpty {
                     Text(m.ejectError).foregroundStyle(.orange)
-                } else if m.devices[m.volume.str("path")] != nil && !m.ejecting {
+                } else if m.devices[m.key(for: m.volume)] != nil && !m.ejecting {
                     Text("Still mounted. Eject before disconnecting.").note()
                 }
                 if m.ready && !m.moving && m.wholeCard && !m.thumbnails.isEmpty && !m.groups.isEmpty {
@@ -805,8 +808,8 @@ struct Panel: View {
                     }.font(.callout)
                 }
                 if m.ready { Button("Prepare for Laptop…") { m.open(.laptop) } }
-                if m.canEject { Button("Eject card") { m.eject() } }
-                if !m.ejecting && !m.ejected && m.reviews[m.volume.str("path")] != nil && !m.groups.isEmpty {
+                if m.canEject { Button(m.slotCount(m.volume) > 1 ? "Eject camera" : "Eject card") { m.eject() } }
+                if !m.ejecting && !m.ejected && m.reviews[m.key(for: m.volume)] != nil && !m.groups.isEmpty {
                     let other = m.otherMedia
                     let label =
                         other == .photos
@@ -828,7 +831,7 @@ struct Panel: View {
             }
             HStack {
                 if !m.receipt.isEmpty { Button("Receipt") { revealReceipts() }.buttonStyle(ButtonLook()) }
-                if !ok && m.devices[m.volume.str("path")] != nil {
+                if !ok && m.devices[m.key(for: m.volume)] != nil {
                     Button("Rescan") { m.scan(m.volume) }.buttonStyle(ButtonLook())
                 }
                 if ok && m.awaiting && LibraryLink.appURL != nil {

@@ -800,7 +800,8 @@ class Tests(unittest.TestCase):
             self.assertEqual(len(skip_rows), 1)
             self.assertEqual(skip_rows[0]["source"], "quick")
 
-            # Move MUST perform a fresh full card read and write a full verified SHA-256 before removal.
+            # Receipt-backed Move skips full card read when (vol, rel, size, mtime, quick) matches
+            # a verified receipt AND Tower confirms the exact SHA-256 is still intact.
             move_reads = []
 
             def spy_move_read(*args, **kwargs):
@@ -810,11 +811,12 @@ class Tests(unittest.TestCase):
             receipt_file3 = receipt_dir / "2026-12-25_000002_abcdef3.jsonl"
             with patch.object(e, "readfile", side_effect=spy_move_read), self.sorter() as s:
                 e.transfer(doc2, "photo", True, s, receipt_file3, lambda: None, timeout=0)
-            self.assertIn(photo["rel"], move_reads)
+            self.assertNotIn(photo["rel"], move_reads)
             rows3 = [json.loads(ln) for ln in receipt_file3.read_text().splitlines()]
             ver_rows = [r for r in rows3 if r.get("verified") == photo["rel"]]
             self.assertEqual(len(ver_rows), 1)
-            self.assertEqual(ver_rows[0]["source"], "card-full")
+            self.assertEqual(ver_rows[0]["source"], "hint")
+            self.assertFalse(self.photo.exists())
 
     def test_scan_and_copy_skip_full_video_read_while_move_verifies(self):
         # Grow the valid MP4 by embedding a valid MP4 'free' padding atom so ExifTool parses it cleanly.
@@ -1006,6 +1008,316 @@ class Tests(unittest.TestCase):
         self.assertEqual(moved["removed"], 8)
         self.assertEqual(moved["new"], 0)
         self.assertFalse(list(self.vol.rglob("MC-Recovery-*")))
+
+    def test_usb_storage_tree_groups_camera_luns_not_hub(self):
+        tree = [
+            {
+                "IOObjectClass": "IOUSBHostDevice",
+                "idVendor": 0x054C,
+                "idProduct": 0x0FC9,
+                "USB Vendor Name": "Sony",
+                "USB Product Name": "ILCE-7RM6",
+                "USB Serial Number": "CFB7A014BBA5",
+                "locationID": 17825792,
+                "IORegistryEntryChildren": [
+                    {
+                        "IOObjectClass": "IOUSBHostInterface",
+                        "bInterfaceClass": 8,
+                        "idVendor": 0x054C,
+                        "idProduct": 0x0FC9,
+                        "USB Serial Number": None,
+                        "locationID": 17825792,
+                        "IORegistryEntryChildren": [
+                            {
+                                "IOObjectClass": "IOUSBMassStorageDriverNub",
+                                "idVendor": 0x054C,
+                                "idProduct": 0x0FC9,
+                                "USB Serial Number": None,
+                                "locationID": None,
+                                "IORegistryEntryChildren": [
+                                    {
+                                        "Protocol Characteristics": {"SCSI Logical Unit Number": 0},
+                                        "Device Characteristics": {"Product Name": "DSC"},
+                                        "IORegistryEntryChildren": [
+                                            {"BSD Name": "disk8", "IORegistryEntryChildren": [{"BSD Name": "disk8s1"}]}
+                                        ],
+                                    },
+                                    {
+                                        "Protocol Characteristics": {"SCSI Logical Unit Number": 1},
+                                        "Device Characteristics": {"Product Name": "DSC"},
+                                        "IORegistryEntryChildren": [
+                                            {"BSD Name": "disk9", "IORegistryEntryChildren": [{"BSD Name": "disk9s1"}]}
+                                        ],
+                                    },
+                                    {
+                                        "Protocol Characteristics": {"SCSI Logical Unit Number": 2},
+                                        "Device Characteristics": {"Product Name": "DSC"},
+                                        "IORegistryEntryChildren": [
+                                            {"BSD Name": "disk10", "IORegistryEntryChildren": [{"BSD Name": "disk10s1"}]}
+                                        ],
+                                    },
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            },
+            {
+                "IOObjectClass": "IOUSBHostDevice",
+                "idVendor": 0x05AC,
+                "idProduct": 0x8010,
+                "USB Vendor Name": "Apple",
+                "USB Product Name": "USB3.1 Hub",
+                "USB Serial Number": "0000000000000000",
+                "locationID": 35651584,
+                "IORegistryEntryChildren": [
+                    {
+                        "IOObjectClass": "IOUSBHostDevice",
+                        "idVendor": 0x152D,
+                        "idProduct": 0x0583,
+                        "USB Vendor Name": "SSK",
+                        "USB Product Name": "Portable SSD",
+                        "USB Serial Number": "SSK12345",
+                        "locationID": 35655680,
+                        "IORegistryEntryChildren": [
+                            {
+                                "Protocol Characteristics": {"SCSI Logical Unit Number": 0},
+                                "Device Characteristics": {"Product Name": "Portable SSD"},
+                                "IORegistryEntryChildren": [
+                                    {"BSD Name": "disk6", "IORegistryEntryChildren": [{"BSD Name": "disk6s1"}]}
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            },
+        ]
+        m = e._parse_usb_storage_tree(tree)
+        cam_id = "usb:054c:0fc9:CFB7A014BBA5"
+        for disk_name, lun in (("disk8", 0), ("disk8s1", 0), ("disk9", 1), ("disk9s1", 1), ("disk10", 2), ("disk10s1", 2)):
+            self.assertEqual(m[disk_name]["usb_id"], cam_id)
+            self.assertEqual(m[disk_name]["product"], "ILCE-7RM6")
+            self.assertEqual(m[disk_name]["lun"], lun)
+            self.assertTrue(m[disk_name]["is_camera_usb"])
+            self.assertEqual(m[disk_name]["whole_disks"], ["disk10", "disk8", "disk9"])
+        # SSD behind Apple USB3.1 Hub must bind to SSK SSD, NOT the hub.
+        self.assertEqual(m["disk6"]["usb_id"], "usb:152d:0583:SSK12345")
+        self.assertEqual(m["disk6s1"]["product"], "Portable SSD")
+        self.assertFalse(m["disk6s1"]["is_camera_usb"])
+        self.assertEqual(m["disk6s1"]["whole_disks"], ["disk6"])
+
+    def test_peek_camera_model_photo_and_sony_xml(self):
+        import struct
+
+        # Build a minimal JPEG with Exif IFD0 Model = "RICOH GR III" and DateTimeOriginal.
+        def make_exif_jpeg(model_bytes, dt_bytes):
+            tiff = bytearray(b"II*\x00" + struct.pack("<I", 8))
+            # IFD0: 2 entries (Model=0x0110, ExifIFD=0x8769)
+            ifd0_off = 8
+            data_off = ifd0_off + 2 + 2 * 12 + 4
+            exif_ifd_off = data_off + len(model_bytes)
+            dt_off = exif_ifd_off + 2 + 12 + 4
+            tiff += struct.pack("<H", 2)
+            tiff += struct.pack("<HHII", 0x0110, 2, len(model_bytes), data_off)
+            tiff += struct.pack("<HHII", 0x8769, 4, 1, exif_ifd_off)
+            tiff += struct.pack("<I", 0)
+            tiff += model_bytes
+            tiff += struct.pack("<H", 1)
+            tiff += struct.pack("<HHII", 0x9003, 2, len(dt_bytes), dt_off)
+            tiff += struct.pack("<I", 0)
+            tiff += dt_bytes
+            payload = b"Exif\x00\x00" + bytes(tiff)
+            return b"\xff\xd8\xff\xe1" + struct.pack(">H", len(payload) + 2) + payload + b"\xff\xd9"
+
+        card_jpg = self.base / "card_jpg"
+        p = card_jpg / "DCIM/100MSDCF/R0001234.JPG"
+        p.parent.mkdir(parents=True)
+        p.write_bytes(make_exif_jpeg(b"RICOH GR III\x00", b"2026:12:25 12:00:00\x00"))
+        self.assertEqual(e._peek_camera_model(card_jpg), "RICOH GR III")
+
+        card_xml = self.base / "card_xml"
+        x = card_xml / "PRIVATE/M4ROOT/CLIP/C0001M01.XML"
+        x.parent.mkdir(parents=True)
+        x.write_bytes(
+            b'<NonRealTimeMeta><CreationDate value="2026-12-25T12:00:00-08:00"/><Device modelName="ILCE-7RM6"/></NonRealTimeMeta>'
+        )
+        self.assertEqual(e._peek_camera_model(card_xml), "ILCE-7RM6")
+
+    def test_multislot_scan_copy_and_move(self):
+        slot1 = self.base / "slot1"
+        slot2 = self.base / "slot2"
+        for s in (slot1, slot2):
+            s.mkdir()
+        s1_photo = slot1 / "DCIM/100MSDCF/DSC00001.JPG"
+        s1_clip = slot1 / "PRIVATE/M4ROOT/CLIP/C0144.MP4"
+        s1_xml = s1_clip.with_name("C0144M01.XML")
+        s1_thumb = slot1 / "PRIVATE/M4ROOT/THMBNL/C0144T01.JPG"
+        s2_photo = slot2 / "DCIM/102MSDCF/DSC00002.JPG"
+        for p in (s1_photo, s1_clip, s1_thumb, s2_photo):
+            p.parent.mkdir(parents=True, exist_ok=True)
+        # Distinct content so each file produces a unique SHA-256.
+        s1_photo.write_bytes(Photo.read_bytes())
+        s1_clip.write_bytes(Movie.read_bytes())
+        s1_xml.write_bytes(
+            b'<NonRealTimeMeta><CreationDate value="2026-12-06T17:00:00-08:00"/><Device modelName="ILCE-7RM6"/></NonRealTimeMeta>'
+        )
+        s1_thumb.write_bytes(Photo.read_bytes())
+        s2_bytes = bytearray(Photo.read_bytes())
+        s2_bytes.extend(b"\x00\x00")
+        s2_photo.write_bytes(bytes(s2_bytes))
+
+        v1 = dict(
+            path=str(slot1),
+            card=True,
+            uuid="SLOT1-UUID",
+            node="disk8s1",
+            dev=slot1.stat().st_dev,
+            writable=True,
+            name="Untitled",
+            camera="ILCE-7RM6",
+            usb_group="usb:054c:0fc9:TEST",
+            lun=0,
+            expected_slots=2,
+        )
+        v2 = dict(
+            path=str(slot2),
+            card=True,
+            uuid="SLOT2-UUID",
+            node="disk9s1",
+            dev=slot2.stat().st_dev,
+            writable=True,
+            name="RICOH GR",
+            camera="ILCE-7RM6",
+            usb_group="usb:054c:0fc9:TEST",
+            lun=1,
+            expected_slots=2,
+        )
+        compound = dict(
+            path="camera://usb:054c:0fc9:TEST",
+            card=True,
+            uuid="SLOT1-UUID+SLOT2-UUID",
+            node="disk8s1",
+            dev=0,
+            writable=True,
+            name="ILCE-7RM6",
+            camera="ILCE-7RM6",
+            usb_group="usb:054c:0fc9:TEST",
+            expected_slots=2,
+            slots=[v1, v2],
+        )
+        outer = self
+
+        class MultiSort(e.Server):
+            def upload(self, v, f, p, tick, abort=None):
+                h = super().upload(v, f, p, tick, abort=abort)
+                if p.startswith(e.INBOX + "/"):
+                    (outer.remote / p).rename(outer.jpg / Path(p).name)
+                return h
+
+        by_path = {v1["path"]: v1, v2["path"]: v2}
+        with patch.object(e, "volume", side_effect=lambda p: by_path[p].copy()):
+            doc = e.scan(compound)
+            self.assertEqual(doc["model"], "ILCE-7RM6")
+            self.assertEqual(len(doc["groups"]), 3)  # 1 video + 2 photos across both slots
+            copied = self.runjob(doc, "both", move=False, server=MultiSort())
+            self.assertEqual(copied["new"], 5)  # video + xml + thumb + 2 photos
+            self.assertEqual(copied["removed"], 0)
+            with open(copied["receipt"]) as r:
+                lines = [json.loads(line) for line in r]
+            self.assertEqual(lines[0]["device"], "ILCE-7RM6")
+            self.assertEqual(lines[0]["slots"], 2)
+            verified_vols = {l["verified"]: l["vol"] for l in lines if "verified" in l}
+            self.assertEqual(verified_vols["DCIM/100MSDCF/DSC00001.JPG"], "SLOT1-UUID")
+            self.assertEqual(verified_vols["DCIM/102MSDCF/DSC00002.JPG"], "SLOT2-UUID")
+            self.assertEqual(verified_vols["PRIVATE/M4ROOT/CLIP/C0144.MP4"], "SLOT1-UUID")
+
+            moved = self.runjob(copied["doc"], "both", move=True, server=MultiSort())
+            self.assertEqual(moved["removed"], 5)
+            self.assertEqual(moved["new"], 0)
+            self.assertFalse(s1_photo.exists())
+            self.assertFalse(s1_clip.exists())
+            self.assertFalse(s1_xml.exists())
+            self.assertFalse(s1_thumb.exists())
+            self.assertFalse(s2_photo.exists())
+            self.assertFalse(list(slot1.rglob("MC-Recovery-*")))
+            self.assertFalse(list(slot2.rglob("MC-Recovery-*")))
+
+    def test_card_manifest_and_receipt_backed_move(self):
+        # Copy on Mac 1 writes portable .move-copy-manifest.json on the card root.
+        mac1_home = self.base / "mac1"
+        mac2_home = self.base / "mac2"
+        mac1_home.mkdir()
+        mac2_home.mkdir()
+        with patch.object(e.Path, "home", return_value=mac1_home):
+            doc = e.scan(self.v)
+            with self.sorter() as s:
+                res = e.transfer(doc, "photo", False, s, self.base / "m1.jsonl", lambda: None, timeout=0)
+            self.assertEqual(res["new"], 1)
+        manifest_path = self.vol / e._CARD_MANIFEST_NAME
+        self.assertTrue(manifest_path.is_file())
+        data = json.loads(manifest_path.read_text(encoding="utf8"))
+        self.assertEqual(data["version"], 1)
+        self.assertEqual(data["vol"], self.v["uuid"])
+        self.assertIn("DCIM/photo.jpg", data["entries"])
+
+        # Move on Mac 2 (empty local Receipts!) uses card manifest to skip full readfile().
+        e._RECEIPT_CACHE.clear()
+        reads = []
+        real_readfile = e.readfile
+
+        def spy_read(*args, **kwargs):
+            reads.append(args[1]["rel"])
+            return real_readfile(*args, **kwargs)
+
+        with patch.object(e.Path, "home", return_value=mac2_home):
+            doc2 = e.scan(self.v)
+            with patch.object(e, "readfile", side_effect=spy_read), self.sorter() as s:
+                rec2 = self.base / "m2.jsonl"
+                res2 = e.transfer(doc2, "photo", True, s, rec2, lambda: None, timeout=0)
+            self.assertEqual(res2["removed"], 1)
+            self.assertNotIn("DCIM/photo.jpg", reads)
+            self.assertFalse(self.photo.exists())
+            rows2 = [json.loads(ln) for ln in rec2.read_text().splitlines()]
+            self.assertTrue(any(r.get("verified") == "DCIM/photo.jpg" and r.get("source") == "hint" for r in rows2))
+
+        # Move pruned the last entry and removed the empty manifest cleanly.
+        self.assertFalse(manifest_path.exists())
+        self.assertEqual(e._load_card_manifests([self.v]), {})
+
+    def test_fast_video_move_skips_full_card_read_for_ftp_clip(self):
+        pad_len = 512 * 1024
+        free_atom = pad_len.to_bytes(4, "big") + b"free" + (b"\x00" * (pad_len - 8))
+        self.clip.write_bytes(self.clip.read_bytes() + free_atom)
+        self.vid.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(self.clip, self.vid / self.clip.name)
+        shutil.copy2(self.xml, self.vid / self.xml.name)
+        shutil.copy2(self.thumb, self.vid / self.thumb.name)
+
+        empty_home = self.base / "empty_home"
+        empty_home.mkdir()
+        e._RECEIPT_CACHE.clear()
+        reads = []
+        real_readfile = e.readfile
+
+        def spy_read(*args, **kwargs):
+            reads.append(args[1]["rel"])
+            return real_readfile(*args, **kwargs)
+
+        with (
+            patch.object(e.Path, "home", return_value=empty_home),
+            patch.dict(os.environ, MC_FAST_VIDEO_MOVE="1"),
+        ):
+            doc = e.scan(self.v)
+            with patch.object(e, "readfile", side_effect=spy_read), self.sorter() as s:
+                rec = self.base / "fast_vid_move.jsonl"
+                res = e.transfer(doc, "video", True, s, rec, lambda: None, timeout=0)
+        self.assertEqual(res["removed"], 3)
+        self.assertNotIn(str(self.clip.relative_to(self.vol)), reads)
+        self.assertFalse(self.clip.exists())
+        rows = [json.loads(ln) for ln in rec.read_text().splitlines()]
+        clip_rows = [r for r in rows if r.get("verified") == str(self.clip.relative_to(self.vol))]
+        self.assertEqual(len(clip_rows), 1)
+        self.assertEqual(clip_rows[0]["source"], "quick-video")
 
 
 if __name__ == "__main__":

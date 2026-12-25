@@ -307,7 +307,7 @@ final class FloatingPanel: NSPanel {
         if !model.devices.isEmpty && !model.busy {
             for path in model.devices.keys.sorted() {
                 if let dev = model.devices[path] {
-                    let actionTitle = (model.reviews[path] == nil ? "Scan " : "Review ") + dev.str("name")
+                    let actionTitle = (model.reviews[path] == nil ? "Scan " : "Review ") + model.deviceTitle(dev)
                     let mi = NSMenuItem(title: actionTitle, action: #selector(menuReviewDevice(_:)), keyEquivalent: "")
                     mi.target = self
                     mi.representedObject = path

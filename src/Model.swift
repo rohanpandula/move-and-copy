@@ -37,14 +37,30 @@ func prettyCamera(_ model: String) -> String {
         "ILCE-7RM5": "Sony α7R V",
         "ILCE-7RM4": "Sony α7R IV",
         "ILCE-7M4": "Sony α7 IV",
+        "ILCE-7M5": "Sony α7 V",
         "ILCE-7CM2": "Sony α7C II",
+        "ILCE-6700": "Sony α6700",
         "ILCE-1": "Sony α1",
         "ILCE-1M2": "Sony α1 II",
         "ILCE-9M3": "Sony α9 III",
         "ILME-FX3": "Sony FX3",
         "ILME-FX30": "Sony FX30",
         "ZV-E1": "Sony ZV-E1",
+        "ZV-E10M2": "Sony ZV-E10 II",
         "Canon EOS R5m2": "Canon EOS R5 II",
+        "RICOH GR III": "Ricoh GR III",
+        "RICOH GR IIIx": "Ricoh GR IIIx",
+        "RICOH GR IV": "Ricoh GR IV",
+        "X100VI": "Fujifilm X100VI",
+        "X100V": "Fujifilm X100V",
+        "X-T5": "Fujifilm X-T5",
+        "X-H2": "Fujifilm X-H2",
+        "X-H2S": "Fujifilm X-H2S",
+        "GFX100 II": "Fujifilm GFX100 II",
+        "GFX100S II": "Fujifilm GFX100S II",
+        "LEICA Q3": "Leica Q3",
+        "LEICA Q3 43": "Leica Q3 43",
+        "LEICA M11": "Leica M11",
     ]
     return map[model] ?? model
 }
@@ -129,6 +145,10 @@ final class Agent: ObservableObject {
                 serverTotalBytes = 0
                 devices.removeAll()
                 capacities.removeAll()
+                rawVolumes.removeAll()
+                rawStats.removeAll()
+                for timer in cameraSettleTimers.values { timer.cancel() }
+                cameraSettleTimers.removeAll()
                 reviews.removeAll()
                 lastSelection.removeAll()
                 pending.removeAll()
@@ -239,7 +259,7 @@ final class Agent: ObservableObject {
     var shouldEject = false
     var ready: Bool { preview.num("total") > 0 && preview.num("ready") == preview.num("total") }
     var canEject: Bool {
-        volume.flag("card") && devices[volume.str("path")] != nil && !sourceDisconnected && !ejected
+        volume.flag("card") && devices[key(for: volume)] != nil && !sourceDisconnected && !ejected
             && !ejecting
     }
     var wholeCard: Bool { chosen.count == groups.count && (doc["held"] as? [String] ?? []).isEmpty }
@@ -254,16 +274,15 @@ final class Agent: ObservableObject {
         let id = UUID()
         thumbnailGeneration = id
         thumbnails = []
-        let root = URL(fileURLWithPath: volume.str("path"))
-        let paths = groups.prefix(5).map {
-            ($0.files.first?.str("rel") ?? "", $0.str("kind") == "video")
+        let items: [(URL, Bool)] = groups.prefix(5).compactMap { g in
+            guard let f = g.files.first, let url = fileURL(for: f) else { return nil }
+            return (url, g.str("kind") == "video")
         }
         DispatchQueue.global(qos: .utility).async {
-            var images = [NSImage?](repeating: nil, count: paths.count)
+            var images = [NSImage?](repeating: nil, count: items.count)
             let lock = NSLock()
-            DispatchQueue.concurrentPerform(iterations: paths.count) { idx in
-                let (rel, video) = paths[idx]
-                let url = root.appendingPathComponent(rel)
+            DispatchQueue.concurrentPerform(iterations: items.count) { idx in
+                let (url, video) = items[idx]
                 guard url.resolvingSymlinksInPath() == url else { return }
                 var thumb: NSImage?
                 if video {
@@ -301,8 +320,7 @@ final class Agent: ObservableObject {
     }
     func ejectDevice(_ v: J) {
         guard !busy && !committing && v.flag("card") else { return }
-        let path = v.str("path")
-        guard devices[path] != nil else { return }
+        guard devices[key(for: v)] != nil else { return }
         DispatchQueue.global(qos: .utility).async { [prefs] in
             let p = Self.worker(["eject"], prefs: prefs)
             let writer = Pipe()
@@ -401,6 +419,9 @@ final class Agent: ObservableObject {
     @Published var pending = [J]() { didSet { onMenuUpdate() } }
     @Published var devices = [String: J]() { didSet { onMenuUpdate() } }
     @Published var capacities = [String: String]()
+    private var rawVolumes = [String: J]()
+    private var rawStats = [String: (used: Int64, total: Int64)]()
+    private var cameraSettleTimers = [String: DispatchWorkItem]()
     // Valid only for this mount. Never persist a selection across reconnects.
     @Published private(set) var reviews = [String: J]()
     private var lastSelection = [String: Mode]()
@@ -423,9 +444,40 @@ final class Agent: ObservableObject {
         !chosen.isEmpty && !(selected.photosOn && !pics.isEmpty && !doc.str("photoError").isEmpty)
             && !(selected.videosOn && !movies.isEmpty && !doc.str("videoError").isEmpty)
     }
+    func deviceTitle(_ v: J) -> String {
+        let cam = v.str("camera")
+        return cam.isEmpty ? v.str("name") : prettyCamera(cam)
+    }
+    func slotCount(_ v: J) -> Int {
+        (v["slots"] as? [J])?.count ?? 1
+    }
+    func key(for v: J) -> String {
+        let group = v.str("usb_group")
+        return (!group.isEmpty && v.flag("card")) ? ("camera://" + group) : v.str("path")
+    }
+    func volumeContainsMount(_ v: J, path: String) -> Bool {
+        if v.str("path") == path { return true }
+        return (v["slots"] as? [J])?.contains(where: { $0.str("path") == path }) == true
+    }
+    func fileURL(for f: J) -> URL? {
+        if let slots = volume["slots"] as? [J],
+            let idx = (f["slot"] as? NSNumber)?.intValue,
+            idx >= 0 && idx < slots.count
+        {
+            let diskRel = f.str("disk_rel").isEmpty ? f.str("rel") : f.str("disk_rel")
+            let base = slots[idx].str("path")
+            guard !base.isEmpty && !diskRel.isEmpty else { return nil }
+            return URL(fileURLWithPath: base).appendingPathComponent(diskRel)
+        }
+        let base = volume.str("path")
+        let rel = f.str("rel")
+        guard !base.isEmpty && !rel.isEmpty else { return nil }
+        return URL(fileURLWithPath: base).appendingPathComponent(rel)
+    }
     var title: String {
         let model = doc.str("model")
-        return model.isEmpty ? volume.str("name") : prettyCamera(model)
+        if !model.isEmpty { return prettyCamera(model) }
+        return deviceTitle(volume)
     }
     static func worker(_ args: [String], prefs: Preferences) -> Process {
         let p = Process()
@@ -449,62 +501,163 @@ final class Agent: ObservableObject {
         }
         return true
     }
-    static func volumeCapacityText(_ url: URL) -> String {
+    static func volumeUsage(_ url: URL) -> (used: Int64, total: Int64)? {
         guard
             let vals = try? url.resourceValues(forKeys: [
                 .volumeTotalCapacityKey, .volumeAvailableCapacityKey,
             ]),
             let total = vals.volumeTotalCapacity, total > 0
-        else { return "" }
-        if let avail = vals.volumeAvailableCapacity {
-            let used = max(0, total - avail)
-            return "\(amount(Double(used))) used of \(amount(Double(total)))"
+        else { return nil }
+        let avail = vals.volumeAvailableCapacity ?? total
+        return (Int64(max(0, total - avail)), Int64(total))
+    }
+    static func volumeCapacityText(_ url: URL) -> String {
+        guard let u = volumeUsage(url) else { return "" }
+        return "\(amount(Double(u.used))) used of \(amount(Double(u.total)))"
+    }
+    private func rebuildDevices() {
+        var grouped = [String: [J]]()
+        for raw in rawVolumes.values {
+            let k = key(for: raw)
+            grouped[k, default: []].append(raw)
         }
-        return amount(Double(total))
+        var nextDevices = [String: J]()
+        var nextCaps = [String: String]()
+        for (k, items) in grouped {
+            let sorted = items.sorted {
+                let l0 = Int($0.num("lun"))
+                let l1 = Int($1.num("lun"))
+                return l0 != l1 ? l0 < l1 : $0.str("path") < $1.str("path")
+            }
+            if sorted.count == 1 {
+                nextDevices[k] = sorted[0]
+            } else {
+                let cam = sorted.first(where: { !$0.str("camera").isEmpty })?.str("camera") ?? ""
+                let expected = max(
+                    sorted.count,
+                    Int(sorted.map { $0.num("expected_slots") }.max() ?? 1))
+                nextDevices[k] = [
+                    "path": k,
+                    "card": sorted.allSatisfy { $0.flag("card") },
+                    "uuid": sorted.map { $0.str("uuid") }.joined(separator: "+"),
+                    "node": sorted[0].str("node"),
+                    "dev": 0,
+                    "writable": sorted.allSatisfy { $0.flag("writable") },
+                    "name": cam.isEmpty ? sorted[0].str("name") : cam,
+                    "camera": cam,
+                    "usb_group": sorted[0].str("usb_group"),
+                    "expected_slots": expected,
+                    "slots": sorted,
+                ]
+            }
+            var sumUsed: Int64 = 0
+            var sumTotal: Int64 = 0
+            for slot in sorted {
+                if let u = rawStats[slot.str("path")] {
+                    sumUsed += u.used
+                    sumTotal += u.total
+                }
+            }
+            if sumTotal > 0 {
+                var cap = "\(amount(Double(sumUsed))) used of \(amount(Double(sumTotal)))"
+                if sorted.count > 1 { cap += " · \(sorted.count) cards" }
+                nextCaps[k] = cap
+            }
+        }
+        devices = nextDevices
+        capacities = nextCaps
+        reviews = reviews.filter { nextDevices[$0.key] != nil }
+        lastSelection = lastSelection.filter { nextDevices[$0.key] != nil }
+        var seenPending = Set<String>()
+        var updatedPending = [J]()
+        for item in pending {
+            let k = key(for: item)
+            guard let live = nextDevices[k], !seenPending.contains(k) else { continue }
+            seenPending.insert(k)
+            updatedPending.append(live)
+        }
+        pending = updatedPending
+    }
+    private func autoTrigger(_ k: String) {
+        cameraSettleTimers[k]?.cancel()
+        cameraSettleTimers[k] = nil
+        guard let dev = devices[k] else { return }
+        if screen == .idle && !settings {
+            scan(dev)
+        } else {
+            if let idx = pending.firstIndex(where: { key(for: $0) == k }) {
+                pending[idx] = dev
+            } else if key(for: volume) != k {
+                pending.append(dev)
+            }
+            if !settings { onShow() }
+        }
     }
     var probes = [String: UUID]()
     func detect(_ u: URL, auto: Bool) {
         guard configured && Self.dependencies else { return }
         let path = u.path
         guard u.deletingLastPathComponent().path == "/Volumes", !u.lastPathComponent.hasPrefix("."),
-            devices[path] == nil
+            rawVolumes[path] == nil
         else { return }
         let token = UUID()
         probes[path] = token
-        DispatchQueue.global(qos: .utility).async { [prefs] in
+        DispatchQueue.global(qos: .utility).async { [weak self, prefs] in
+            guard let self else { return }
             defer {
-                DispatchQueue.main.async { if self.probes[path] == token { self.probes[path] = nil } }
+                DispatchQueue.main.async { [weak self] in
+                    if self?.probes[path] == token { self?.probes[path] = nil }
+                }
             }
             guard let info = try? u.resourceValues(forKeys: [.volumeIsLocalKey]),
                 info.volumeIsLocal == true,
                 Self.isExternalCandidate(u)
             else { return }
             guard let v = Agent.request(["probe", path], prefs: prefs)?["vol"] as? J else { return }
-            let cap = Self.volumeCapacityText(u)
-            DispatchQueue.main.async {
-                guard self.probes[path] == token && self.devices[path] == nil else { return }
-                self.devices[path] = v
-                if !cap.isEmpty { self.capacities[path] = cap }
+            let usage = Self.volumeUsage(u)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.probes[path] == token && self.rawVolumes[path] == nil else { return }
+                self.rawVolumes[path] = v
+                if let usage { self.rawStats[path] = usage }
+                self.rebuildDevices()
+                let k = self.key(for: v)
+                guard let dev = self.devices[k] else { return }
+                if self.screen == .choose && self.key(for: self.volume) == k && !self.busy {
+                    self.reviews[k] = nil
+                    self.scan(dev)
+                    return
+                }
                 if auto {
-                    if self.screen == .idle && !self.settings {
-                        self.scan(v)
+                    let expected = max(1, Int(dev.num("expected_slots")))
+                    let mounted = self.slotCount(dev)
+                    if !dev.str("usb_group").isEmpty && mounted < expected {
+                        self.cameraSettleTimers[k]?.cancel()
+                        let work = DispatchWorkItem { [weak self] in
+                            self?.autoTrigger(k)
+                        }
+                        self.cameraSettleTimers[k] = work
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: work)
                     } else {
-                        self.pending.append(v)
-                        if !self.settings { self.onShow() }
+                        self.autoTrigger(k)
                     }
                 }
             }
         }
     }
     func unmount(_ path: String) {
-        reviews[path] = nil
-        lastSelection[path] = nil
+        let affectedKey = rawVolumes[path].map { key(for: $0) }
+        rawVolumes[path] = nil
+        rawStats[path] = nil
         probes[path] = nil
-        devices[path] = nil
-        capacities[path] = nil
-        pending.removeAll { $0.str("path") == path }
-        if volume.str("path") == path { sourceDisconnected = true }
-        if volume.str("path") == path && screen != .done {
+        if let k = affectedKey {
+            cameraSettleTimers[k]?.cancel()
+            cameraSettleTimers[k] = nil
+            reviews[k] = nil
+            lastSelection[k] = nil
+        }
+        rebuildDevices()
+        if volumeContainsMount(volume, path: path) { sourceDisconnected = true }
+        if volumeContainsMount(volume, path: path) && screen != .done {
             if !committing { cancel() }
             if !committing {
                 detail = "Device disconnected. No originals were removed."
@@ -547,23 +700,24 @@ final class Agent: ObservableObject {
         }
     }
     func scan(_ v: J) {
-        guard !settings && !busy && !committing && devices[v.str("path")] != nil else { return }
-        reviews[v.str("path")] = nil
-        lastSelection[v.str("path")] = nil
+        let k = key(for: v)
+        guard !settings && !busy && !committing, let live = devices[k] else { return }
+        reviews[k] = nil
+        lastSelection[k] = nil
         settings = false
         doc = [:]
-        volume = v
+        volume = live
         sourceDisconnected = false
         ejected = false
         receipt = ""
         prepare = prefs.prepare
         selected = prefs.media
         screen = .scan
-        pending.removeAll { $0.str("path") == v.str("path") }
+        pending.removeAll { key(for: $0) == k }
         status = ["phase": "Looking for photos and videos"]
         refreshLinkState()
         onShow()
-        run(["scan"], v)
+        run(["scan"], live)
     }
     func selectAvailable(_ choice: Mode) {
         if pics.isEmpty && !movies.isEmpty {
@@ -575,9 +729,9 @@ final class Agent: ObservableObject {
         }
     }
     func review(_ v: J, choice: Mode? = nil) {
-        let path = v.str("path")
-        guard !settings && !busy && !committing, let device = devices[path] else { return }
-        guard let saved = reviews[path] else {
+        let k = key(for: v)
+        guard !settings && !busy && !committing, let device = devices[k] else { return }
+        guard let saved = reviews[k] else {
             scan(device)
             return
         }
@@ -587,7 +741,7 @@ final class Agent: ObservableObject {
         prepare = prefs.prepare
         doc = saved
         loadFilm()
-        selectAvailable(choice ?? lastSelection[path] ?? prefs.media)
+        selectAvailable(choice ?? lastSelection[k] ?? prefs.media)
         receipt = ""
         detail = ""
         settings = false
@@ -614,7 +768,7 @@ final class Agent: ObservableObject {
             screen == .choose && available && !settings
                 && (!move || (!prefs.copyOnly && volume.flag("writable")))
         else { return }
-        reviews[volume.str("path")] = nil
+        reviews[key(for: volume)] = nil
         let liveActive = LibraryLink.active
         lightroomActive = liveActive
         lightroomMode = LibraryLink.mode
@@ -677,15 +831,16 @@ final class Agent: ObservableObject {
             }
             selectAvailable(selected)
             loadFilm()
-            reviews[volume.str("path")] = doc
-            lastSelection[volume.str("path")] = selected
+            let k = key(for: volume)
+            reviews[k] = doc
+            lastSelection[k] = selected
             NSLog("Review ready with %d photos and %d videos", pics.count, movies.count)
             screen = .choose
             release()
             refreshLinkState()
             onShow()
         case "commit":
-            guard moving, screen == .transfer, devices[volume.str("path")] != nil, let pipe = input else {
+            guard moving, screen == .transfer, devices[key(for: volume)] != nil, let pipe = input else {
                 cancel()
                 fail("Connection changed.")
                 return
@@ -697,11 +852,11 @@ final class Agent: ObservableObject {
         case "done":
             result = row
             result["doc"] = nil
-            let path = volume.str("path")
-            if let updated = row["doc"] as? J, !sourceDisconnected, devices[path] != nil {
+            let k = key(for: volume)
+            if let updated = row["doc"] as? J, !sourceDisconnected, devices[k] != nil {
                 doc = updated
-                reviews[path] = updated
-                lastSelection[path] = otherMedia ?? selected
+                reviews[k] = updated
+                lastSelection[k] = otherMedia ?? selected
             }
             release()
             committing = false

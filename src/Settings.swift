@@ -339,6 +339,9 @@ struct SettingsView: View {
             Toggle("Ask again before Move", isOn: $draft.confirmMove).disabled(draft.copyOnly)
             Toggle("Re-read originals before deleting on Move", isOn: $draft.recheckMove).disabled(
                 draft.copyOnly)
+            Toggle("Fast Move for already-uploaded videos (FTP)", isOn: $draft.fastVideoMove).disabled(
+                draft.copyOnly)
+            Toggle("Write portable import manifest on cards", isOn: $draft.cardManifest)
             Stepper(
                 "Wait for photo sorting up to \(draft.sortMinutes) min", value: $draft.sortMinutes,
                 in: 1...120)
