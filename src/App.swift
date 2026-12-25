@@ -19,6 +19,20 @@ final class FloatingPanel: NSPanel {
     var host: NSHostingView<Panel>!
     let model = Agent()
     var timer: Timer?
+    var libraryTimer: Timer?
+    private var inspecting = false
+    private func inspectLibrary() {
+        let prefs = model.prefs
+        guard !inspecting, !model.busy, LibraryLink.supportsHistory, LibraryLink.matches(prefs) else { return }
+        inspecting = true
+        DispatchQueue.global(qos: .utility).async {
+            LibraryLink.inspect(prefs)
+            DispatchQueue.main.async {
+                self.inspecting = false
+                NotificationCenter.default.post(name: LibraryLink.checked, object: nil)
+            }
+        }
+    }
     var settingsWindow: NSWindow?
     private var saved: Preferences?
     private var keyMonitor: Any?
@@ -108,6 +122,15 @@ final class FloatingPanel: NSPanel {
             guard let self = self, self.panel.isVisible else { return }
             self.position()
         }
+        listeners.append(
+            NotificationCenter.default.addObserver(
+                forName: LibraryLink.arrival, object: nil, queue: .main
+            ) { [weak self] _ in self?.inspectLibrary() }
+        )
+        inspectLibrary()
+        libraryTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
+            self?.inspectLibrary()
+        }
         if CommandLine.arguments.contains("--show") { show() }
     }
     func openSettings() {
@@ -144,6 +167,7 @@ final class FloatingPanel: NSPanel {
         let next = saved
         saved = nil
         model.closeSettings(next)
+        if next != nil { inspectLibrary() }
         LaptopPackages.shared.configure(model.prefs.watchExports)
     }
     func position() {

@@ -22,6 +22,9 @@ struct Preferences: Equatable {
     var watchExports = false
     var prepare = true
     var notifyReady = true
+    var telegramDecisions = true
+    var checkReplacements = false
+    var repairLibrary = true
     var ejectCamera = true
     var sound = false
     var showReceipt = false
@@ -56,6 +59,9 @@ struct Preferences: Equatable {
         read("eta", &p.eta)
         read("binary", &p.binary)
         read("watchExports", &p.watchExports)
+        read("repairLibrary", &p.repairLibrary)
+        read("checkReplacements", &p.checkReplacements)
+        read("telegramDecisions", &p.telegramDecisions)
         read("prepare", &p.prepare)
         read("notifyReady", &p.notifyReady)
         read("ejectCamera", &p.ejectCamera)
@@ -79,6 +85,9 @@ struct Preferences: Equatable {
             "clips": clips, "excluded": identifiers, "driveNames": driveNames, "media": media.rawValue,
             "scanAtLaunch": scanAtLaunch, "scanOnConnect": scanOnConnect, "cameraOnly": cameraOnly,
             "copyOnly": copyOnly, "confirmMove": confirmMove, "sortMinutes": sortMinutes,
+            "repairLibrary": repairLibrary,
+            "checkReplacements": checkReplacements,
+            "telegramDecisions": telegramDecisions,
             "watchExports": watchExports, "prepare": prepare, "notifyReady": notifyReady, "ejectCamera": ejectCamera,
             "graph": graph, "eta": eta, "binary": binary, "sound": sound, "showReceipt": showReceipt,
         ]

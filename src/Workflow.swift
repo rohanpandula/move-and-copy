@@ -1,4 +1,5 @@
 import AppKit
+import NetFS
 import SwiftUI
 import UserNotifications
 
@@ -34,7 +35,8 @@ enum LibraryLink {
         p.arguments = ["-I", "-B", script.path, op, file]
         p.standardOutput = pipe
         guard (try? p.run()) != nil else { return ["error": "Unavailable"] }
-        let limit: Double = op == "backup" ? 1810 : op == "retry" ? 280 : op == "health" ? 120 : 25
+        let limit: Double =
+            ["monitor","refresh"].contains(op) ? 650 : op == "backup" ? 1810 : op == "retry" ? 280 : op == "health" ? 120 : 25
         let timeout = DispatchWorkItem { if p.isRunning { p.terminate() } }
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + limit, execute: timeout)
         defer { timeout.cancel() }
@@ -48,6 +50,27 @@ enum LibraryLink {
         withBundleIdentifier: "com.adobe.LightroomClassicCC7")
     static func open() {
         if let appURL { NSWorkspace.shared.openApplication(at: appURL, configuration: .init()) }
+    }
+    static let arrival = Notification.Name("CardReceiptCompleted")
+    static let checked = Notification.Name("LibraryCheckCompleted")
+    static var supportsHistory: Bool { profile.flag("history") }
+    static func inspect(_ prefs: Preferences) {
+        guard supportsHistory, matches(prefs) else { return }
+        if prefs.repairLibrary, active, let url = URL(string: profile.str("share")),
+            url.scheme == "smb", url.host?.lowercased() == prefs.serverName.lowercased(),
+            url.user == nil, url.password == nil, url.pathComponents.count == 2,
+            url.lastPathComponent == prefs.libraryName,
+            !FileManager.default.fileExists(atPath: "/Volumes/" + prefs.libraryName)
+        {
+            let options = NSMutableDictionary(dictionary: ["UIOption": "NoUI"])
+            _ = NetFSMountURLSync(url as CFURL, nil, nil, nil, options, nil, nil)
+        }
+        let flags = [
+            "repair": prefs.repairLibrary, "identity": prefs.checkReplacements,
+            "telegram": prefs.telegramDecisions,
+        ]
+        guard let data = try? JSONEncoder().encode(flags) else { return }
+        _ = call("monitor", String(decoding: data, as: UTF8.self))
     }
     static func receipts() -> [URL] {
         let items =
@@ -130,6 +153,7 @@ struct LibraryPane: View {
     var history: Bool
     @State private var report: J = [:]
     @State private var latest: J = [:]
+    @State private var ledger: J = [:]
     @State private var recent = [ReceiptSummary]()
     @State private var loading = false
     @State private var review = false
@@ -139,14 +163,19 @@ struct LibraryPane: View {
     @State private var failure = ""
     @State private var updated: Date?
     private var connected: Bool { LibraryLink.matches(prefs) }
-    func refresh() {
+    func refresh(check: Bool = false) {
         guard !loading else { return }
         loading = true
         DispatchQueue.global(qos: .utility).async {
             let items = LibraryLink.receipts().prefix(50).map(ReceiptSummary.init)
+            if check && connected && LibraryLink.supportsHistory {
+                _ = LibraryLink.call("refresh")
+            }
             let info = !history && connected ? LibraryLink.call("health") : [:]
+            let tracked = connected && LibraryLink.supportsHistory
+            let snapshot = tracked ? LibraryLink.call("history") : [:]
             var progress: J = [:]
-            if !history && connected,
+            if !history && connected && !tracked,
                 let job = items.first(where: {
                     $0.complete && $0.header.str("library") == prefs.library
                         && $0.header.str("server") == prefs.serverName && $0.header.str("prepare") == "1"
@@ -157,6 +186,7 @@ struct LibraryPane: View {
             }
             let latestJob = progress
             DispatchQueue.main.async {
+                ledger = snapshot
                 latest = latestJob
                 recent = items
                 report = info
@@ -209,16 +239,20 @@ struct LibraryPane: View {
                 Spacer()
                 if loading {
                     ProgressView().controlSize(.small)
-                } else if let updated {
+                } else if let updated, !history || !LibraryLink.supportsHistory {
                     Text(updated, style: .time).foregroundStyle(.secondary)
                 }
                 Button {
-                    refresh()
+                    refresh(check: true)
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }.disabled(loading).help("Refresh")
             }
         }.onAppear { refresh() }
+            .onReceive(NotificationCenter.default.publisher(for: LibraryLink.checked)) { _ in refresh() }
+        if connected && LibraryLink.supportsHistory {
+            ShootList(ledger: ledger, history: history, loading: loading)
+        }
         if history {
             Section("Recent receipts on this Mac") {
                 if recent.isEmpty && !loading { Text("No receipts yet.") }
@@ -384,5 +418,163 @@ struct CameraPresetPicker: View {
                 Color.primary.opacity(choice == value ? 0.07 : 0), in: RoundedRectangle(cornerRadius: 7)
             ).contentShape(Rectangle())
         }.buttonStyle(.plain)
+    }
+}
+
+private struct ShootList: View {
+    let ledger: J
+    let history: Bool
+    let loading: Bool
+    var body: some View {
+        let shoots = ledger["shoots"] as? [J] ?? []
+        let issues = ledger["issues"] as? [String] ?? []
+        let date = Date(timeIntervalSince1970: ledger.num("updated"))
+        let stale = ledger.flag("offline") || Date().timeIntervalSince(date) > 900
+        if !issues.isEmpty || ledger.flag("deliveryFailed") {
+            Section("Needs attention") {
+                ForEach(issues, id: \.self) { label in
+                    Label(label, systemImage: "exclamationmark.triangle").textSelection(.enabled)
+                }
+                if ledger.flag("deliveryFailed") {
+                    Text("Telegram unavailable. Delivery will retry automatically.")
+                }
+            }.foregroundStyle(.orange)
+        }
+        Section {
+            if ledger.num("updated") > 0 {
+                LabeledContent(
+                    stale ? "Last known results" : "Checked",
+                    value: date.formatted(date: .abbreviated, time: .shortened)
+                )
+                .foregroundStyle(stale ? Color.orange : Color.secondary)
+            }
+            if let changes = ledger["changed"] as? [String], !changes.isEmpty {
+                DisclosureGroup("Changed files · \(changes.count)") {
+                    ForEach(changes, id: \.self) { Text($0).textSelection(.enabled) }
+                }
+            }
+            if ledger.num("seeding") > 0 {
+                Text("Building the file index · \(Int(ledger.num("seeding"))) remaining").foregroundStyle(
+                    .secondary)
+            }
+            if shoots.isEmpty && !loading {
+                Text(
+                    ledger.num("updated") == 0
+                        ? "Waiting for the first library check." : "No shoots recorded yet.")
+            }
+            ForEach(Array(shoots.prefix(history ? 50 : 1).enumerated()), id: \.offset) { _, shoot in
+                ShootRow(shoot: shoot).id(shoot.str("title"))
+            }
+        } header: {
+            Text(history ? "Shoots by date and camera" : "Latest shoot")
+        }
+    }
+}
+
+private struct ShootRow: View {
+    let shoot: J
+    @State private var expanded = false
+    @State private var opening = false
+    @State private var message = ""
+    func count(_ key: String) -> Int { Int(shoot.num(key)) }
+    func ratio(_ key: String, _ total: String = "photos") -> String { "\(count(key)) of \(count(total))" }
+    var summary: String {
+        var parts = [count("card") == 0 ? "FTP" : count("server") == 0 ? "Card" : "Card + FTP"]
+        for (k, label) in [("photos", "photo"), ("videos", "video"), ("companions", "sidecar")]
+        where count(k) > 0 {
+            parts.append("\(count(k)) \(label)" + (count(k) == 1 ? "" : "s"))
+        }
+        return parts.joined(separator: " · ")
+    }
+    var state: String {
+        if !(shoot["details"] as? [String] ?? []).isEmpty { return "Review" }
+        if count("skipped") > 0 { return "\(count("skipped")) skipped" }
+        if count("waiting") > 0 { return "Importing" }
+        if count("imported") < count("photos") { return "Outside Lightroom" }
+        if count("ready") < count("photos") { return "Check previews" }
+        if count("pending") > 0 { return "XMP pending" }
+        if count("backed") < count("files") {
+            return count("photos") > 0 ? "Previews ready · Backup pending" : "Backup pending"
+        }
+        return count("photos") > 0 ? "Previews ready · Backed up" : "Backup verified"
+    }
+    var body: some View {
+        DisclosureGroup(isExpanded: $expanded) {
+            LabeledContent("Originals on server", value: ratio("present", "files"))
+            if count("card") > 0 { LabeledContent("Match card receipt", value: ratio("verified", "card")) }
+            if count("photos") > 0 {
+                LabeledContent("In Lightroom", value: ratio("imported"))
+                let names = (shoot["presets"] as? [String] ?? []).joined(separator: ", ")
+                if count("applied") > 0 {
+                    LabeledContent("Preset applied", value: "\(count("applied")) · " + names)
+                }
+                if count("kept") > 0 { LabeledContent("Imported without preset", value: "\(count("kept"))") }
+                if count("applied") + count("kept") < count("imported") {
+                    LabeledContent(
+                        "Preset history unavailable",
+                        value: "\(count("imported")-count("applied")-count("kept"))")
+                }
+                LabeledContent(
+                    "Previews · \(count("width")) px",
+                    value: shoot.flag("cache") ? ratio("ready") : "Unavailable")
+                if count("imported") > 0 {
+                    LabeledContent(
+                        "XMP for imported photos",
+                        value: !shoot.flag("xmp")
+                            ? "Check settings"
+                            : count("pending") == 0 ? "No pending writes" : "\(count("pending")) pending")
+                }
+            }
+            LabeledContent("Backup matches original · SHA-256", value: ratio("backed", "files"))
+            ForEach(shoot["details"] as? [String] ?? [], id: \.self) {
+                Text($0).foregroundStyle(.orange).textSelection(.enabled)
+            }
+            if !message.isEmpty { Text(message).font(.caption) }
+            HStack {
+                if count("imported") > 0 {
+                    Button(opening ? "Opening…" : "Open in Lightroom") { openShoot() }.disabled(
+                        opening || !LibraryLink.active)
+                }
+                Button("Show Folder") {
+                    let url = URL(fileURLWithPath: LibraryLink.profile.str("sortedPath"))
+                        .appendingPathComponent(shoot.str("date"))
+                    if !NSWorkspace.shared.open(url) { message = "Reconnect the library share in Finder." }
+                }
+            }
+        } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(shoot.str("title")).fontWeight(.medium).fixedSize(horizontal: false, vertical: true)
+                    Text(summary).font(.callout).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text(state).font(.callout).multilineTextAlignment(.trailing)
+                    .foregroundStyle(state == "Review" ? Color.orange : Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }.padding(.vertical, 4)
+        }
+    }
+    func openShoot() {
+        opening = true
+        message = ""
+        DispatchQueue.global(qos: .utility).async {
+            let ticket = LibraryLink.call("select", shoot.str("title")).str("ticket")
+            if !ticket.isEmpty {
+                DispatchQueue.main.async { LibraryLink.open() }
+                for _ in 0..<90 {
+                    Thread.sleep(forTimeInterval: 1)
+                    let result = LibraryLink.read("selection-result")
+                    if result == ticket + " selected" || result == ticket + " failed" { break }
+                }
+            }
+            let ok = !ticket.isEmpty && LibraryLink.read("selection-result") == ticket + " selected"
+            DispatchQueue.main.async {
+                opening = false
+                if !ok {
+                    message =
+                        "Couldn’t select this shoot. Check the active catalog and Library filters, or use Show Folder."
+                }
+            }
+        }
     }
 }

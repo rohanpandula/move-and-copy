@@ -209,6 +209,7 @@ final class Agent: ObservableObject {
     }
     func followUp() {
         guard linked, !receipt.isEmpty else { return }
+        NotificationCenter.default.post(name: LibraryLink.arrival, object: nil)
         let name = (receipt as NSString).lastPathComponent
         let job = receipt
         DispatchQueue.global(qos: .utility).async {

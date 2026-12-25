@@ -434,6 +434,17 @@ struct SettingsView: View {
                     "Lightroom requests JPEG previews at this size. Turn preparation off to skip new photos copied by this app. Wireless imports keep their own settings."
                 )
             }
+            if LibraryLink.supportsHistory {
+                Section {
+                    Toggle("Repair missing previews and retry failed TIFFs", isOn: $draft.repairLibrary)
+                    Toggle("Check for replaced files", isOn: $draft.checkReplacements)
+                    Toggle("Telegram when a decision is needed", isOn: $draft.telegramDecisions)
+                } header: {
+                    Text("Library checks")
+                } footer: {
+                    Text("While Move & Copy runs, it checks every five minutes and can reconnect the share. Replacement checks build a SHA-256 index in the background. Changes are flagged for review. Alerts use your upload bot.")
+                }
+            }
             Section {
                 ForEach(presets.cameras.keys.sorted(), id: \.self) { key in
                     LabeledContent(presets.cameras[key] ?? key) {

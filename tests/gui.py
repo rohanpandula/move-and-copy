@@ -40,6 +40,15 @@ swift = (
         store.removePersistentDomain(forName: Bundle.main.bundleIdentifier!)
         var fixture = Preferences()
         precondition(fixture.serverName == "your server")
+        precondition(!fixture.checkReplacements && fixture.repairLibrary && fixture.telegramDecisions)
+        var checks = fixture
+        checks.checkReplacements = true
+        checks.repairLibrary = false
+        checks.telegramDecisions = false
+        checks.save(store)
+        let savedChecks = Preferences.load(store)
+        precondition(savedChecks.checkReplacements && !savedChecks.repairLibrary && !savedChecks.telegramDecisions)
+        fixture.save(store)
         fixture.host = "demo-nas"
         precondition(fixture.serverName == "demo-nas")
         var alternate = fixture
