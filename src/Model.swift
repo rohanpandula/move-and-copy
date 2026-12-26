@@ -237,7 +237,6 @@ final class Agent: ObservableObject {
     static let lightroomIcon: NSImage? = LibraryLink.appURL.map {
         NSWorkspace.shared.icon(forFile: $0.path)
     }
-    var onLayout: (CGFloat) -> Void = { _ in }
     var onMenuUpdate: () -> Void = {}
     func refreshLinkState() {
         DispatchQueue.global(qos: .utility).async {

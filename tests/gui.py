@@ -28,10 +28,11 @@ swift = (
     + """
         var step=0
         func snap(_ file:String) {
-            self.position()
             let view = self.panel.contentView ?? self.host!
             view.layoutSubtreeIfNeeded()
+            let fit = ceil(self.host.fittingSize.height)
             print(file,self.host.fittingSize,self.host.frame, self.panel.frame)
+            precondition(abs(self.panel.frame.height - fit) <= 1, "\\(file) height mismatch: panel=\\(self.panel.frame.height) fit=\\(fit)")
             if let image=view.bitmapImageRepForCachingDisplay(in:view.bounds) {
                 view.cacheDisplay(in:view.bounds,to:image)
                 try! image.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:file+".png"))
@@ -154,35 +155,49 @@ swift = (
                     let path=model.volume.str("path")
                     model.unmount(path)
                     precondition(model.reviews[path] == nil)
+                    var towerPrefs = fixture
+                    towerPrefs.host = "root@tower"
+                    towerPrefs.scanAtLaunch = false
+                    towerPrefs.scanOnConnect = false
+                    model.settings = true
+                    model.closeSettings(towerPrefs)
                     model.volume = ["camera": "ILCE-7CR", "name": "Untitled", "writable": true]
-                    model.status = ["phase": "Checking photos", "fraction": 1.0, "file": "DSC01275.ARW"]
+                    model.status = ["phase": "Looking for photos and videos"]
                     model.screen = .scan
                     show()
                     step=8
                 }
             case 8:
-                snap("scan_progress")
-                model.screen = .idle
-                var towerPrefs = fixture
-                towerPrefs.host = "root@tower"
-                model.settings = true
-                model.closeSettings(towerPrefs)
-                model.volume = ["camera": "ILCE-7CR", "name": "Untitled", "writable": true]
-                model.doc = ["groups": [["kind": "photo", "files": [["rel": "DSC01275.ARW"]]], ["kind": "video", "files": [["rel": "C0001.MP4"]]]]]
-                model.selected = .both
-                model.moving = true
-                model.progress = [142e6, 138e6, 42e6, 41e6, 43e6, 41.5e6, 128e6, 42e6, 41e6, 40.5e6, 41.3e6, 41.2e6, 41.4e6, 41.3e6]
-                model.status = ["phase": "Copying", "fraction": 0.96, "bytes": 5_260_000_000.0, "total": 5_500_000_000.0, "fileIndex": 57, "fileCount": 57, "speed": 41_300_000.0, "eta": 5, "bottleneck": "card"]
-                model.screen = .transfer
-                show()
+                snap("scan_initial")
+                // Mutate scan in place while panel is already visible (no show() call!)
+                model.status = ["phase": "Checking photos", "fraction": 1.0, "file": "DSC01275.ARW"]
                 step=9
             case 9:
+                snap("scan_progress")
+                // Transition through choose -> transfer (no graph) -> transfer (with graph) without calling show()
+                model.doc = ["groups": [["kind": "photo", "day": "2026-12-25", "category": "raw", "files": [["rel": "DSC01275.ARW", "sig": [1,1,30000000]]]], ["kind": "video", "day": "2026-12-25", "category": "video", "files": [["rel": "C0001.MP4", "sig": [1,1,100000000]]]]]]
+                model.selected = .both
+                model.screen = .choose
+                step=10
+            case 10:
+                snap("choose_before_transfer")
+                model.moving = true
+                model.progress = []
+                model.status = ["phase": "Copying"]
+                model.screen = .transfer
+                step=11
+            case 11:
+                snap("transfer_no_graph")
+                model.progress = [142e6, 138e6, 42e6, 41e6, 43e6, 41.5e6, 128e6, 42e6, 41e6, 40.5e6, 41.3e6, 41.2e6, 41.4e6, 41.3e6]
+                model.status = ["phase": "Copying", "fraction": 0.96, "bytes": 5_260_000_000.0, "total": 5_500_000_000.0, "fileIndex": 57, "fileCount": 57, "speed": 41_300_000.0, "eta": 5, "bottleneck": "card"]
+                step=12
+            case 12:
                 snap("transfer_move")
                 print("Copy, reopen, move videos, review photos, move photos and unmount passed")
                 exit(0)
             default: break
             }
-            if model.screen == .error {print(model.detail);exit(1)}
+            if step <= 7 && model.screen == .error {print(model.detail);exit(1)}
         }
     }
 """

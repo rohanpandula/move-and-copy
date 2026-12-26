@@ -1,11 +1,6 @@
 import AppKit
 import SwiftUI
 
-private struct PanelHeightKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
-}
-
 struct Panel: View {
     @ObservedObject var m: Agent
     @State var expanded = false
@@ -17,7 +12,6 @@ struct Panel: View {
     @State var held = false
     @State var confirm = false
     @State var fileFilter = 0
-    @State private var lastHeight: CGFloat = 0
     func icon(_ symbol: String, _ hint: String, _ f: @escaping () -> Void) -> some View {
         Button(action: f) {
             Image(systemName: symbol).font(.system(size: 15, weight: .medium)).foregroundStyle(muted)
@@ -938,25 +932,12 @@ struct Panel: View {
         .background(
             Color(nsColor: .windowBackgroundColor).opacity(0.45)
         )
-        .background(
-            GeometryReader { g in
-                Color.clear.preference(key: PanelHeightKey.self, value: g.size.height)
-            }
-        )
-        .onPreferenceChange(PanelHeightKey.self) { h in
-            let rounded = ceil(h)
-            if rounded > 0 && abs(rounded - lastHeight) >= 1 {
-                lastHeight = rounded
-                m.onLayout(rounded)
-            }
-        }
         .onChange(of: m.screen) {
             reviewing = false
             details = false
             expanded = false
             held = false
             fileFilter = 0
-            lastHeight = 0
         }
     }
 }

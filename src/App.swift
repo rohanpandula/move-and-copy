@@ -5,6 +5,17 @@ import SwiftUI
 final class FloatingPanel: NSPanel {
     override var canBecomeKey: Bool { true }
 }
+final class SizingHostingView<Content: View>: NSHostingView<Content> {
+    var onSizeChange: (() -> Void)?
+    override func layout() {
+        super.layout()
+        onSizeChange?()
+    }
+    override func invalidateIntrinsicContentSize() {
+        super.invalidateIntrinsicContentSize()
+        onSizeChange?()
+    }
+}
 @main final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     static func main() {
         signal(SIGPIPE, SIG_IGN)
@@ -16,9 +27,9 @@ final class FloatingPanel: NSPanel {
     }
     var item: NSStatusItem!
     var panel: FloatingPanel!
-    var host: NSHostingView<Panel>!
+    var host: SizingHostingView<Panel>!
     var scroll: NSScrollView!
-    private var measuredHeight: CGFloat = 0
+    private var positioning = false
     let model = Agent()
     var timer: Timer?
     var libraryTimer: Timer?
@@ -52,7 +63,7 @@ final class FloatingPanel: NSPanel {
         item.button?.target = self
         item.button?.action = #selector(toggle)
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
-        host = NSHostingView(rootView: Panel(m: model))
+        host = SizingHostingView(rootView: Panel(m: model))
         host.sizingOptions = [.intrinsicContentSize]
         panel = FloatingPanel(
             contentRect: NSRect(x: 0, y: 0, width: 426, height: 250),
@@ -86,10 +97,8 @@ final class FloatingPanel: NSPanel {
         model.onHide = { [weak self] in self?.panel.orderOut(nil) }
         model.onSettings = { [weak self] in self?.openSettings() }
         model.onMenuUpdate = { [weak self] in self?.updateStatusItem() }
-        model.onLayout = { [weak self] h in
-            guard let self else { return }
-            self.measuredHeight = h
-            guard self.panel.isVisible, !self.layoutScheduled else { return }
+        host.onSizeChange = { [weak self] in
+            guard let self, !self.positioning, self.panel.isVisible, !self.layoutScheduled else { return }
             self.layoutScheduled = true
             DispatchQueue.main.async {
                 self.layoutScheduled = false
@@ -279,10 +288,10 @@ final class FloatingPanel: NSPanel {
         guard let screen = item.button?.window?.screen ?? NSScreen.main else { return }
         let bounds = screen.visibleFrame
         let width: CGFloat = 426
-        host.invalidateIntrinsicContentSize()
-        host.layoutSubtreeIfNeeded()
-        let fallback = ceil(host.fittingSize.height)
-        let fit = measuredHeight > 0 ? ceil(measuredHeight) : (fallback > 0 ? fallback : 250)
+        positioning = true
+        defer { positioning = false }
+        let rawFit = ceil(host.fittingSize.height)
+        let fit = rawFit > 0 ? rawFit : 250
         let height = min(bounds.height - 18, max(120, fit))
         let midX = item.button?.window?.frame.midX ?? (bounds.maxX - width / 2)
         let x = max(bounds.minX + 8, min(bounds.maxX - width - 10, round(midX - width / 2)))
