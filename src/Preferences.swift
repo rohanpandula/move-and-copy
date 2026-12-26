@@ -14,6 +14,7 @@ struct Preferences: Equatable {
     var scanOnConnect = true
     var cameraOnly = false
     var copyOnly = false
+    var defaultMove = true
     var confirmMove = false
     var recheckMove = true
     var fastVideoMove = true
@@ -56,6 +57,7 @@ struct Preferences: Equatable {
         read("scanOnConnect", &p.scanOnConnect)
         read("cameraOnly", &p.cameraOnly)
         read("copyOnly", &p.copyOnly)
+        read("defaultMove", &p.defaultMove)
         read("confirmMove", &p.confirmMove)
         read("recheckMove", &p.recheckMove)
         read("fastVideoMove", &p.fastVideoMove)
@@ -80,7 +82,10 @@ struct Preferences: Equatable {
     var serverName: String {
         let name = host.components(separatedBy: "@").last ?? ""
         guard !name.isEmpty else { return "your server" }
-        return port.isEmpty ? name : name + ":" + port
+        let display = (name == name.lowercased() && name.allSatisfy(\.isLetter))
+            ? name.prefix(1).uppercased() + name.dropFirst()
+            : name
+        return port.isEmpty ? display : display + ":" + port
     }
     var libraryName: String { (library as NSString).lastPathComponent }
     var route: [String] { [host, port, library, inbox, sorted, clips] }
@@ -90,7 +95,7 @@ struct Preferences: Equatable {
             "host": host, "port": port, "library": library, "inbox": inbox, "sorted": sorted,
             "clips": clips, "excluded": identifiers, "driveNames": driveNames, "media": media.rawValue,
             "scanAtLaunch": scanAtLaunch, "scanOnConnect": scanOnConnect, "cameraOnly": cameraOnly,
-            "copyOnly": copyOnly, "confirmMove": confirmMove, "recheckMove": recheckMove,
+            "copyOnly": copyOnly, "defaultMove": defaultMove, "confirmMove": confirmMove, "recheckMove": recheckMove,
             "fastVideoMove": fastVideoMove, "cardManifest": cardManifest,
             "sortMinutes": sortMinutes,
             "repairLibrary": repairLibrary,

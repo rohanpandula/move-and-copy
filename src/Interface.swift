@@ -330,13 +330,22 @@ struct Panel: View {
     @ViewBuilder var importAction: some View {
         let count = m.copyCount
         let canMove = !m.prefs.copyOnly && m.volume.flag("writable")
+        let primaryMove = canMove && m.prefs.defaultMove
         let label =
-            count == 0
-            ? "Verify \(m.chosen.count) " + (m.chosen.count == 1 ? "Item" : "Items")
-            : "Copy \(count) " + (count == 1 ? "Item" : "Items")
+            primaryMove
+            ? (count == 0
+                ? "Verify & Clear \(m.chosen.count) " + (m.chosen.count == 1 ? "Item" : "Items")
+                : "Move \(m.chosen.count) " + (m.chosen.count == 1 ? "Item" : "Items"))
+            : (count == 0
+                ? "Verify \(m.chosen.count) " + (m.chosen.count == 1 ? "Item" : "Items")
+                : "Copy \(count) " + (count == 1 ? "Item" : "Items"))
         HStack(spacing: 0) {
             Button {
-                m.begin(false)
+                if primaryMove {
+                    if m.prefs.confirmMove { confirm = true } else { m.begin(true) }
+                } else {
+                    m.begin(false)
+                }
             } label: {
                 Text(label).fontWeight(.semibold).frame(maxWidth: .infinity).frame(height: 34).contentShape(
                     Rectangle())
@@ -344,13 +353,24 @@ struct Panel: View {
             if canMove {
                 Rectangle().fill(.white.opacity(0.4)).frame(width: 1, height: 18)
                 Menu {
-                    Button("Copy · Keep originals") { m.begin(false) }
-                    Divider()
-                    Button(
-                        "Move · Remove all \(m.chosen.count) selected items after verification",
-                        role: .destructive
-                    ) {
-                        if m.prefs.confirmMove { confirm = true } else { m.begin(true) }
+                    if primaryMove {
+                        Button(
+                            "Move · Remove all \(m.chosen.count) selected items after verification",
+                            role: .destructive
+                        ) {
+                            if m.prefs.confirmMove { confirm = true } else { m.begin(true) }
+                        }
+                        Divider()
+                        Button("Copy · Keep originals") { m.begin(false) }
+                    } else {
+                        Button("Copy · Keep originals") { m.begin(false) }
+                        Divider()
+                        Button(
+                            "Move · Remove all \(m.chosen.count) selected items after verification",
+                            role: .destructive
+                        ) {
+                            if m.prefs.confirmMove { confirm = true } else { m.begin(true) }
+                        }
                     }
                 } label: {
                     Image(systemName: "chevron.down").font(.system(size: 12, weight: .bold)).frame(
@@ -468,17 +488,23 @@ struct Panel: View {
                         systemImage: "clock.badge.exclamationmark"
                     ).font(.system(size: 12)).foregroundStyle(.orange)
                 }
+                let canMove = !m.prefs.copyOnly && m.volume.flag("writable")
+                let primaryMove = canMove && m.prefs.defaultMove
                 if m.copyCount == 0 && !m.chosen.isEmpty {
                     Label(
-                        "All selected items appear to be on \(m.prefs.serverName) — run Copy to verify.",
+                        primaryMove
+                            ? "All selected items appear to be on \(m.prefs.serverName) — Move verifies and clears them."
+                            : "All selected items appear to be on \(m.prefs.serverName) — run Copy to verify.",
                         systemImage: "checkmark.seal.fill"
                     ).font(.system(size: 12)).foregroundStyle(green)
                 }
                 Text(
-                    "Copy keeps your originals."
-                        + (m.prefs.copyOnly || !m.volume.flag("writable")
-                            ? " Copy only."
-                            : " Move removes all selected originals after verification, including matches.")
+                    primaryMove
+                        ? "Move removes all selected originals after verification, including matches. Use the menu for Copy."
+                        : "Copy keeps your originals."
+                            + (!canMove
+                                ? " Copy only."
+                                : " Move removes all selected originals after verification, including matches.")
                 ).note()
                 if m.wholeCard && m.canEject && m.prefs.ejectCamera {
                     Text("This card will eject after verification.").note()
@@ -505,13 +531,24 @@ struct Panel: View {
         if phase.hasPrefix("Removing") { return 3 }
         return 0
     }
+    func amountPair(_ done: Double, _ total: Double) -> String {
+        let gb: Double = m.prefs.binary ? 1_073_741_824 : 1e9
+        let mb: Double = m.prefs.binary ? 1_048_576 : 1e6
+        if total >= gb {
+            return String(format: "%.2f of %.2f %@", done / gb, total / gb, m.prefs.binary ? "GiB" : "GB")
+        }
+        if total >= mb {
+            return String(format: "%.1f of %.1f %@", done / mb, total / mb, m.prefs.binary ? "MiB" : "MB")
+        }
+        return amount(done) + " of " + amount(total)
+    }
     @ViewBuilder func pipelineBar(_ phase: String) -> some View {
         let showSort = m.selected.photosOn && !m.pics.isEmpty
         let steps: [(Int, String)] =
             [(0, "Copy")] + (showSort ? [(1, "Sort")] : []) + [(2, "Verify")]
-            + (m.moving ? [(3, "Cleanup")] : [])
+            + (m.moving ? [(3, "Clear")] : [])
         let current = pipelineStepIndex(phase)
-        HStack(spacing: 4) {
+        HStack(spacing: 6) {
             ForEach(Array(steps.enumerated()), id: \.offset) { idx, item in
                 let done = item.0 < current
                 let active = item.0 == current
@@ -524,8 +561,11 @@ struct Panel: View {
                     Text(item.1).font(.system(size: 11, weight: active ? .semibold : .regular))
                         .foregroundStyle(done ? green : active ? ink : muted)
                 }
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 if idx < steps.count - 1 {
                     Rectangle().fill(done ? green.opacity(0.5) : Color.primary.opacity(0.12))
+                        .frame(minWidth: 8, maxWidth: .infinity)
                         .frame(height: 1)
                 }
             }
@@ -546,10 +586,24 @@ struct Panel: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(phase == "Copying" ? "Copying to \(m.prefs.serverName)" : phase)
                         .font(.system(size: 16, weight: .semibold))
-                    Text(
-                        m.title
-                            + (m.screen == .transfer ? (m.moving ? " · Move" : " · Copy") : "")
-                    ).note()
+                    HStack(spacing: 6) {
+                        Text(m.title).note()
+                        if m.screen == .transfer {
+                            if m.moving {
+                                Text("Move")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(.orange)
+                                    .padding(.horizontal, 6).padding(.vertical, 1.5)
+                                    .background(Color.orange.opacity(0.16), in: Capsule())
+                            } else {
+                                Text("Copy")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(muted)
+                                    .padding(.horizontal, 6).padding(.vertical, 1.5)
+                                    .background(Color.primary.opacity(0.08), in: Capsule())
+                            }
+                        }
+                    }
                 }
                 Spacer()
                 if phase == "Copying" || phase == "Paused" {
@@ -574,38 +628,45 @@ struct Panel: View {
                             .system(size: 26, weight: .semibold)
                         ).monospacedDigit()
                         Text(unitLabel).foregroundStyle(muted)
-                        if phase == "Copying", !row.str("bottleneck").isEmpty {
-                            Text(row.str("bottleneck") == "card" ? "Card-limited" : "Network-limited")
-                                .font(.system(size: 10.5, weight: .medium))
-                                .foregroundStyle(muted)
-                                .padding(.horizontal, 6).padding(.vertical, 2)
-                                .background(Color.primary.opacity(0.06), in: Capsule())
-                        }
                         Spacer()
                         if m.prefs.eta && eta > 0 {
-                            Text(String(format: "%d:%02d left in this step", eta / 60, eta % 60)).note()
+                            Text(
+                                phase == "Copying"
+                                    ? String(format: "~%d:%02d copy left", eta / 60, eta % 60)
+                                    : String(format: "~%d:%02d left", eta / 60, eta % 60)
+                            ).note()
                                 .monospacedDigit()
                         }
                     }
                     if m.prefs.graph && phase == "Copying" && m.progress.count > 1 {
                         let samples = m.progress
-                        let peak = samples.max() ?? 1
+                        let sorted = samples.sorted()
+                        let peak = sorted.last ?? 1
                         let avg = samples.reduce(0, +) / Double(samples.count)
-                        ZStack(alignment: .topTrailing) {
+                        let p90 = sorted[Int(Double(sorted.count - 1) * 0.90)]
+                        let scaleMax = max(1, samples.count >= 6 ? min(peak, max(p90 * 1.35, avg * 1.5)) : peak)
+                        VStack(spacing: 3) {
+                            HStack {
+                                Text(String(format: "Avg %.0f %@", avg / unitDiv, unitLabel))
+                                Spacer()
+                                Text(String(format: "Peak %.0f %@", peak / unitDiv, unitLabel))
+                            }
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(muted)
                             Canvas { ctx, size in
-                                let avgY = size.height * (1 - 0.94 * avg / peak)
+                                let avgY = size.height * (1 - 0.92 * min(1, avg / scaleMax))
                                 var avgLine = Path()
                                 avgLine.move(to: CGPoint(x: 0, y: avgY))
                                 avgLine.addLine(to: CGPoint(x: size.width, y: avgY))
                                 ctx.stroke(
                                     avgLine,
-                                    with: .color(Color.primary.opacity(0.18)),
+                                    with: .color(Color.primary.opacity(0.14)),
                                     style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
                                 var line = Path()
                                 for (i, n) in samples.enumerated() {
                                     let pt = CGPoint(
                                         x: Double(i) * size.width / Double(samples.count - 1),
-                                        y: size.height * (1 - 0.94 * n / peak))
+                                        y: size.height * (1 - 0.92 * min(1, max(0, n / scaleMax))))
                                     if i == 0 { line.move(to: pt) } else { line.addLine(to: pt) }
                                 }
                                 ctx.stroke(line, with: .color(blue), lineWidth: 1.5)
@@ -614,10 +675,6 @@ struct Panel: View {
                                 line.closeSubpath()
                                 ctx.fill(line, with: .color(blue.opacity(0.1)))
                             }.frame(height: 48)
-                            Text(String(format: "Peak %.0f %@", peak / unitDiv, unitLabel))
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundStyle(muted)
-                                .padding(.horizontal, 4).padding(.vertical, 1)
                         }
                     }
                 }.padding(11).background(
@@ -627,9 +684,9 @@ struct Panel: View {
                 ProgressView(value: percent).progressViewStyle(.linear)
                 let leftLabel: String = {
                     if row.num("total") > 0 {
-                        let base = amount(row.num("bytes")) + " of " + amount(row.num("total"))
+                        let base = amountPair(row.num("bytes"), row.num("total"))
                         if row.num("fileCount") > 0 {
-                            return base + " · \(Int(row.num("fileIndex"))) of \(Int(row.num("fileCount")))"
+                            return base + " · File \(Int(row.num("fileIndex"))) of \(Int(row.num("fileCount")))"
                         }
                         return base
                     }
@@ -643,39 +700,64 @@ struct Panel: View {
                 ProgressView().controlSize(.small)
             }
             if m.screen == .transfer {
-                HStack {
-                    glyph("checkmark.shield", muted)
-                    Text("Verified on " + m.prefs.serverName)
-                    Spacer()
-                    Text(
-                        m.committing || phase == "Rechecking originals"
-                            ? "Complete"
-                            : row["verified"] != nil
-                                ? "\(Int(row.num("verified"))) of \(Int(row.num("count")))" : "Waiting"
-                    ).note()
-                }
-                if m.linked {
+                if m.committing || phase.hasPrefix("Verifying") || phase == "Rechecking originals"
+                    || row["verified"] != nil
+                {
                     HStack {
-                        glyph("externaldrive", muted)
-                        Text("Backup")
+                        glyph("checkmark.shield", muted)
+                        Text("Verified on " + m.prefs.serverName)
                         Spacer()
-                        Text("Check after transfer").note()
+                        Text(
+                            m.committing || phase == "Rechecking originals"
+                                ? "Complete"
+                                : "\(Int(row.num("verified"))) of \(Int(row.num("count")))"
+                        ).note()
                     }
-                    if m.awaiting {
+                }
+                if details {
+                    if phase == "Copying", !row.str("bottleneck").isEmpty {
                         HStack {
-                            glyph("camera.aperture", muted)
-                            Text("Lightroom previews")
+                            glyph("gauge.with.dots.needle.50percent", muted)
+                            Text("Throughput")
                             Spacer()
-                            Text("After sorting").note()
+                            Text(row.str("bottleneck") == "card" ? "Card-limited" : "Network-limited").note()
+                        }
+                    }
+                    if m.linked {
+                        HStack {
+                            glyph("externaldrive", muted)
+                            Text("Backup")
+                            Spacer()
+                            Text("Check after transfer").note()
+                        }
+                        if m.awaiting {
+                            HStack {
+                                glyph("camera.aperture", muted)
+                                Text("Lightroom previews")
+                                Spacer()
+                                Text("After sorting").note()
+                            }
                         }
                     }
                 }
                 Divider()
-                HStack {
-                    Button(details ? "Hide Details" : "Show Details") { details.toggle() }.buttonStyle(.plain)
+                HStack(spacing: 14) {
+                    Button(details ? "Hide Details" : "Show Details") { details.toggle() }
+                        .buttonStyle(.plain)
                         .foregroundStyle(Color.accentColor)
                     Spacer()
+                    if !m.committing {
+                        Button("Stop") {
+                            m.cancel()
+                            m.reset()
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.red.opacity(0.9))
+                        .help("Stop & Keep Originals")
+                    }
                     Button("Hide") { m.onHide() }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(muted)
                 }
             }
             if (details || m.screen == .scan) && !row.str("file").isEmpty {
@@ -686,7 +768,7 @@ struct Panel: View {
                     .system(size: 12, design: .monospaced))
             }
             if m.committing {
-                Text("All files verified. Keep the device connected until cleanup finishes.").note()
+                Text("All files verified. Keep the device connected until originals are cleared.").note()
             } else {
                 if m.screen == .transfer && !details {
                     Text("Keep your camera or drive connected.").note()
@@ -697,7 +779,7 @@ struct Panel: View {
                             : "All originals stay on this device."
                     ).note()
                 }
-                if m.screen == .scan || details || phase == "Paused" {
+                if m.screen == .scan || phase == "Paused" {
                     Button(m.screen == .scan ? "Not Now" : "Stop & Keep Originals") {
                         m.cancel()
                         m.reset()
@@ -851,7 +933,9 @@ struct Panel: View {
             case .choose: choose
             case .done, .error: finish
             }
-        }.font(.system(size: 13)).foregroundStyle(ink).padding(19).frame(width: 426).background(
+        }.font(.system(size: 13)).foregroundStyle(ink).padding(19).frame(width: 426)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(
             Color(nsColor: .windowBackgroundColor).opacity(0.45)
         )
         .background(
@@ -861,9 +945,9 @@ struct Panel: View {
         )
         .onPreferenceChange(PanelHeightKey.self) { h in
             let rounded = ceil(h)
-            if abs(rounded - lastHeight) >= 1 {
+            if rounded > 0 && abs(rounded - lastHeight) >= 1 {
                 lastHeight = rounded
-                m.onLayout()
+                m.onLayout(rounded)
             }
         }
         .onChange(of: m.screen) {
@@ -872,6 +956,7 @@ struct Panel: View {
             expanded = false
             held = false
             fileFilter = 0
+            lastHeight = 0
         }
     }
 }

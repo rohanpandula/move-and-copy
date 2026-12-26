@@ -17,6 +17,8 @@ final class FloatingPanel: NSPanel {
     var item: NSStatusItem!
     var panel: FloatingPanel!
     var host: NSHostingView<Panel>!
+    var scroll: NSScrollView!
+    private var measuredHeight: CGFloat = 0
     let model = Agent()
     var timer: Timer?
     var libraryTimer: Timer?
@@ -72,7 +74,7 @@ final class FloatingPanel: NSPanel {
         effect.layer?.masksToBounds = true
         effect.layer?.borderWidth = 1
         effect.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
-        let scroll = NSScrollView(frame: effect.bounds)
+        scroll = NSScrollView(frame: effect.bounds)
         scroll.autoresizingMask = [.width, .height]
         scroll.hasVerticalScroller = true
         scroll.scrollerStyle = .overlay
@@ -84,8 +86,10 @@ final class FloatingPanel: NSPanel {
         model.onHide = { [weak self] in self?.panel.orderOut(nil) }
         model.onSettings = { [weak self] in self?.openSettings() }
         model.onMenuUpdate = { [weak self] in self?.updateStatusItem() }
-        model.onLayout = { [weak self] in
-            guard let self, self.panel.isVisible, !self.layoutScheduled else { return }
+        model.onLayout = { [weak self] h in
+            guard let self else { return }
+            self.measuredHeight = h
+            guard self.panel.isVisible, !self.layoutScheduled else { return }
             self.layoutScheduled = true
             DispatchQueue.main.async {
                 self.layoutScheduled = false
@@ -112,7 +116,13 @@ final class FloatingPanel: NSPanel {
                     return nil
                 }
                 if event.keyCode == 36 && self.model.screen == .choose && self.model.available {
-                    self.model.begin(false)
+                    let wantMove = self.model.prefs.defaultMove && !self.model.prefs.copyOnly
+                        && self.model.volume.flag("writable")
+                    if wantMove {
+                        if !self.model.prefs.confirmMove { self.model.begin(true) }
+                    } else {
+                        self.model.begin(false)
+                    }
                     return nil
                 }
                 if event.keyCode == 49 && self.model.screen == .transfer {
@@ -269,14 +279,21 @@ final class FloatingPanel: NSPanel {
         guard let screen = item.button?.window?.screen ?? NSScreen.main else { return }
         let bounds = screen.visibleFrame
         let width: CGFloat = 426
-        let fit = ceil(host.intrinsicContentSize.height)
+        host.invalidateIntrinsicContentSize()
+        host.layoutSubtreeIfNeeded()
+        let fallback = ceil(host.fittingSize.height)
+        let fit = measuredHeight > 0 ? ceil(measuredHeight) : (fallback > 0 ? fallback : 250)
         let height = min(bounds.height - 18, max(120, fit))
         let midX = item.button?.window?.frame.midX ?? (bounds.maxX - width / 2)
         let x = max(bounds.minX + 8, min(bounds.maxX - width - 10, round(midX - width / 2)))
         let frame = NSRect(x: x, y: bounds.maxY - height - 7, width: width, height: height)
-        if panel.frame != frame || host.frame.height != fit {
-            host.setFrameSize(NSSize(width: width, height: fit))
+        if panel.frame != frame || host.frame.size != NSSize(width: width, height: fit) || host.frame.origin != .zero {
+            host.frame = NSRect(x: 0, y: 0, width: width, height: fit)
             panel.setFrame(frame, display: true)
+            if fit <= height {
+                scroll.contentView.scroll(to: .zero)
+                scroll.reflectScrolledClipView(scroll.contentView)
+            }
             panel.invalidateShadow()
         }
     }

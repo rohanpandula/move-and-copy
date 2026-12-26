@@ -336,6 +336,7 @@ struct SettingsView: View {
     @ViewBuilder private var transfers: some View {
         Section {
             Toggle("Copy only", isOn: $draft.copyOnly)
+            Toggle("Default action is Move", isOn: $draft.defaultMove).disabled(draft.copyOnly)
             Toggle("Ask again before Move", isOn: $draft.confirmMove).disabled(draft.copyOnly)
             Toggle("Re-read originals before deleting on Move", isOn: $draft.recheckMove).disabled(
                 draft.copyOnly)
