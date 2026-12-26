@@ -153,6 +153,7 @@ swift = (
                 if model.screen == .done {
                     precondition(model.result.num("removed")==1 && model.groups.isEmpty)
                     let path=model.volume.str("path")
+                    precondition(model.reviews[path] == nil)
                     model.unmount(path)
                     precondition(model.reviews[path] == nil)
                     var towerPrefs = fixture

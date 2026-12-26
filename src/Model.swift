@@ -831,8 +831,13 @@ final class Agent: ObservableObject {
             selectAvailable(selected)
             loadFilm()
             let k = key(for: volume)
-            reviews[k] = doc
-            lastSelection[k] = selected
+            if groups.isEmpty {
+                reviews[k] = nil
+                lastSelection[k] = nil
+            } else {
+                reviews[k] = doc
+                lastSelection[k] = selected
+            }
             NSLog("Review ready with %d photos and %d videos", pics.count, movies.count)
             screen = .choose
             release()
@@ -854,8 +859,13 @@ final class Agent: ObservableObject {
             let k = key(for: volume)
             if let updated = row["doc"] as? J, !sourceDisconnected, devices[k] != nil {
                 doc = updated
-                reviews[k] = updated
-                lastSelection[k] = otherMedia ?? selected
+                if groups.isEmpty {
+                    reviews[k] = nil
+                    lastSelection[k] = nil
+                } else {
+                    reviews[k] = updated
+                    lastSelection[k] = otherMedia ?? selected
+                }
             }
             release()
             committing = false
