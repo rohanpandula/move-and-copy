@@ -48,6 +48,7 @@ final class SizingHostingView<Content: View>: NSHostingView<Content> {
         }
     }
     var settingsWindow: NSWindow?
+    private var settingsRouter = SettingsRouter()
     private var settingsReadOnly = false
     private var saved: Preferences?
     private var keyMonitor: Any?
@@ -116,7 +117,7 @@ final class SizingHostingView<Content: View>: NSHostingView<Content> {
         )
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
-            let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
             if mods.isEmpty && self.panel.isVisible && self.settingsWindow == nil
                 && self.panel.attachedSheet == nil
             {
@@ -145,7 +146,7 @@ final class SizingHostingView<Content: View>: NSHostingView<Content> {
                     return nil
                 }
             }
-            guard mods == .command, let key = event.charactersIgnoringModifiers else { return event }
+            guard mods == .command, let key = event.charactersIgnoringModifiers?.lowercased() else { return event }
             if key == "," {
                 self.openSettings()
                 return nil
@@ -213,7 +214,15 @@ final class SizingHostingView<Content: View>: NSHostingView<Content> {
     }
     func openSettings() {
         let readOnly = model.busy
+        let requested = model.settingsPage
+        model.settingsPage = nil
         if let window = settingsWindow {
+            if let requested {
+                let allowed: Set<SettingsPage> = [.history, .health, .laptop]
+                if !settingsReadOnly || allowed.contains(requested) {
+                    settingsRouter.page = requested
+                }
+            }
             NSApp.activate()
             window.makeKeyAndOrderFront(nil)
             return
@@ -221,8 +230,6 @@ final class SizingHostingView<Content: View>: NSHostingView<Content> {
         panel.orderOut(nil)
         settingsReadOnly = readOnly
         if !readOnly { model.settings = true }
-        let requested = model.settingsPage
-        model.settingsPage = nil
         let page: SettingsPage
         if readOnly {
             let allowed: Set<SettingsPage> = [.history, .health, .laptop]
@@ -230,7 +237,8 @@ final class SizingHostingView<Content: View>: NSHostingView<Content> {
         } else {
             page = requested ?? (model.configured ? .general : .server)
         }
-        let view = SettingsView(draft: model.prefs, page: page, readOnly: readOnly) {
+        settingsRouter.page = page
+        let view = SettingsView(draft: model.prefs, router: settingsRouter, readOnly: readOnly) {
             [weak self] next in
             self?.saved = next
             self?.settingsWindow?.close()
@@ -340,7 +348,7 @@ final class SizingHostingView<Content: View>: NSHostingView<Content> {
     }
     private func showContextMenu() {
         let menu = NSMenu()
-        if !model.devices.isEmpty && !model.busy {
+        if !model.devices.isEmpty && !model.busy && !model.settings {
             for path in model.devices.keys.sorted() {
                 if let dev = model.devices[path] {
                     let actionTitle = (model.reviews[path] == nil ? "Scan " : "Review ") + model.deviceTitle(dev)
@@ -386,7 +394,9 @@ final class SizingHostingView<Content: View>: NSHostingView<Content> {
         return true
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if LaptopPackages.shared.busy || model.committing || model.ejecting { return .terminateCancel }
+        if LaptopPackages.shared.busy || model.committing || model.ejecting || !model.ejectingDevices.isEmpty {
+            return .terminateCancel
+        }
         model.cancel()
         return .terminateNow
     }

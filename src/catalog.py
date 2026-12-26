@@ -21,6 +21,25 @@ def check(condition, message):
         raise ValueError(message)
 
 
+def _walk_strict(root):
+    def _raise(err):
+        raise err
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=_raise, followlinks=False):
+        dp = Path(dirpath)
+        for d in dirnames:
+            p = dp / d
+            check(not p.is_symlink(), "Use an export without links.")
+            check("\\" not in d and ":" not in d, "Unexpected file name in export.")
+        for n in filenames:
+            p = dp / n
+            check(not p.is_symlink(), "Use an export without links.")
+            check("\\" not in n and ":" not in n, "Unexpected file name in export.")
+            if n == ".DS_Store":
+                continue
+            yield p
+
+
 def stamp(path):
     st = path.lstat()
     check(stat.S_ISREG(st.st_mode), "Use a local export without aliases or links.")
@@ -53,8 +72,8 @@ def inspect(catalog):
     index = cache / "previews.db"
     files = {catalog: stamp(catalog), index: stamp(index)}
     rows = query(catalog, """SELECT i.id_local, f.id_global, i.fileFormat
-        FROM Adobe_images i JOIN AgLibraryFile f ON i.rootFile = f.id_local""")
-    check(rows and all(fmt != "VIDEO" for _, _, fmt in rows), "Export a selection of photos only.")
+        FROM Adobe_images i LEFT JOIN AgLibraryFile f ON i.rootFile = f.id_local""")
+    check(rows and all(uid is not None and fmt != "VIDEO" for _, uid, fmt in rows), "Export a selection of photos only.")
     photos = {i: uid for i, uid, _ in rows}
     check(all(isinstance(u, str) and re.fullmatch(r"[0-9A-Fa-f-]{36}", u) for u in photos.values()),
           "Unexpected photo identifiers. Use a fresh Lightroom export.")
@@ -84,19 +103,18 @@ def inspect(catalog):
         if not root.exists():
             continue
         check(root.is_dir(), "Invalid Lightroom data folder.")
-        for item in root.rglob("*"):
-            check(not item.is_symlink(), "Use an export without links.")
-            check("\\" not in item.name and ":" not in item.name, "Unexpected file name in export.")
-            if item.is_dir() or item.name == ".DS_Store":
-                continue
+        for item in _walk_strict(root):
             if root == smart:
                 check(item.stem in uuids and item.suffix.lower() == ".dng",
                       "Unexpected Smart Preview. Use a new, separate export folder.")
+                st = stamp(item)
+                check(st[2] > 0, "Incomplete Smart Preview. Wait for export to finish.")
+                files[item] = st
                 smart_count += 1
             else:
                 check(re.fullmatch(r"CURRENT|LOCK|IDENTITY|LOG(?:\.old\.\d+)?|(?:MANIFEST|OPTIONS)-\d+|[\dA-Fa-f_-]+\.(?:sst|log|blob)", item.name),
                       "Unexpected catalog data. Use a fresh Lightroom export.")
-            files[item] = stamp(item)
+                files[item] = stamp(item)
     token = hashlib.sha256()
     for path, attributes in sorted(files.items()):
         token.update(repr((str(path), attributes)).encode())
@@ -129,12 +147,7 @@ def verify_unchanged(catalog, files, changed):
             check(not expected, changed)
             continue
         check(root.is_dir(), "Invalid Lightroom data folder.")
-        actual = set()
-        for item in root.rglob("*"):
-            check(not item.is_symlink(), "Use an export without links.")
-            if item.is_dir() or item.name == ".DS_Store":
-                continue
-            actual.add(item)
+        actual = set(_walk_strict(root))
         check(actual == expected, changed)
 
 

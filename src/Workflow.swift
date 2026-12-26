@@ -57,7 +57,7 @@ enum LibraryLink {
     static func inspect(_ prefs: Preferences) {
         guard supportsHistory, matches(prefs) else { return }
         if prefs.repairLibrary, active, let url = URL(string: profile.str("share")),
-            url.scheme == "smb", url.host?.lowercased() == prefs.serverName.lowercased(),
+            url.scheme == "smb", url.host?.lowercased() == prefs.hostName.lowercased(),
             url.user == nil, url.password == nil, url.pathComponents.count == 2,
             url.lastPathComponent == prefs.libraryName,
             !FileManager.default.fileExists(atPath: "/Volumes/" + prefs.libraryName)
@@ -164,7 +164,7 @@ struct ReceiptSummary: Identifiable {
     }
     var summaryLine: String {
         guard complete else { return date + " · Incomplete" }
-        let n = Int(header.num("count"))
+        let n = header.int("count")
         var parts = [date, n == 1 ? "1 file" : "\(n) files"]
         if bytes > 0 { parts.append(amount(bytes)) }
         if elapsed > 0 { parts.append(formatDuration(elapsed)) }
@@ -184,6 +184,7 @@ struct LibraryPane: View {
     @State private var review = false
     @State private var checking = false
     @State private var backup = ""
+    @State private var backupReceipt: URL?
     @State private var retrying = ""
     @State private var failure = ""
     @State private var updated: Date?
@@ -203,6 +204,7 @@ struct LibraryPane: View {
             if !history && connected && !tracked,
                 let job = items.first(where: {
                     $0.complete && $0.header.str("library") == prefs.library
+                        && $0.header.str("sorted") == prefs.sorted
                         && $0.header.str("server").lowercased() == prefs.serverName.lowercased()
                         && $0.header.str("prepare") == "1"
                 })
@@ -236,13 +238,15 @@ struct LibraryPane: View {
     }
     func check(_ url: URL) {
         checking = true
+        backupReceipt = url
         DispatchQueue.global(qos: .utility).async {
             let info = LibraryLink.call("backup", url.lastPathComponent)
             DispatchQueue.main.async {
                 checking = false
+                guard backupReceipt == url else { return }
                 backup =
                     info.num("count") > 0
-                    ? "\(Int(info.num("verified"))) of \(Int(info.num("count"))) backup files verified by SHA-256."
+                    ? "\(info.int("verified")) of \(info.int("count")) backup files verified by SHA-256."
                     : "Backup check unavailable."
             }
         }
@@ -377,6 +381,7 @@ struct LibraryPane: View {
                         value: report.str("lastBackup").isEmpty ? "Unavailable" : report.str("lastBackup"))
                     if let item = recent.first(where: {
                         $0.complete && $0.header.str("library") == prefs.library
+                            && $0.header.str("sorted") == prefs.sorted
                             && $0.header.str("server").lowercased() == prefs.serverName.lowercased()
                     }) {
                         HStack {
@@ -385,7 +390,7 @@ struct LibraryPane: View {
                             Button(checking ? "Checking…" : "Verify Backup") { check(item.id) }.disabled(
                                 checking)
                         }
-                        if !backup.isEmpty { Text(backup) }
+                        if !backup.isEmpty && backupReceipt == item.id { Text(backup) }
                     }
                 }
             }

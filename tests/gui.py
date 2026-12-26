@@ -212,6 +212,23 @@ swift = (
                 model.screen = .error
                 model.unmount("/tmp/fake-err")
                 precondition(model.screen == .error && model.detail == "Original error", "unmount on error must preserve original detail")
+                // Unmount from choose while editable Settings is open must NOT clear model.settings.
+                model.volume = ["path": "/tmp/fake-settings", "name": "Fake", "writable": true]
+                model.screen = .choose
+                model.settings = true
+                model.unmount("/tmp/fake-settings")
+                precondition(model.settings && model.screen == .idle, "unmount while Settings open must preserve Settings session")
+                model.settings = false
+                // Zero serverFreeBytes with hasServerSpace=true must trigger outOfServerSpace.
+                model.serverFreeBytes = 0
+                model.hasServerSpace = true
+                model.doc = ["groups": [["kind": "photo", "day": "2026-12-25", "category": "raw", "files": [["rel": "A.ARW", "sig": [1,1,1000]]]]]]
+                model.selected = .photos
+                precondition(model.outOfServerSpace, "0 bytes free must trigger outOfServerSpace")
+                // Huge malformed numeric fields must not trap.
+                let huge: J = ["count": NSNumber(value: 1e30)]
+                precondition(huge.int("count") == 0, "huge double must safely clamp to 0")
+                precondition(alternate.hostName == "media.example", "hostName must exclude port")
                 print("Copy, reopen, move videos, review photos, move photos and unmount passed")
                 exit(0)
             default: break

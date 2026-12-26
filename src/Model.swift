@@ -9,12 +9,19 @@ extension Dictionary where Key == String, Value == Any {
     func str(_ k: String) -> String { self[k] as? String ?? "" }
     func flag(_ k: String) -> Bool { self[k] as? Bool ?? false }
     func num(_ k: String) -> Double { (self[k] as? NSNumber)?.doubleValue ?? 0 }
+    func int(_ k: String) -> Int {
+        let d = num(k)
+        guard d.isFinite, d >= Double(Int.min), d <= Double(Int.max) else { return 0 }
+        return Int(d)
+    }
     var files: [J] { self["files"] as? [J] ?? [] }
 }
 func amount(_ n: Double) -> String {
-    ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .decimal)
+    guard n.isFinite, n >= 0, n < Double(Int64.max / 2) else { return "0 bytes" }
+    return ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .decimal)
 }
 func formatDuration(_ seconds: Double) -> String {
+    guard seconds.isFinite, seconds >= 0, seconds < 365 * 86400 else { return "—" }
     let s = max(1, Int(round(seconds)))
     if s < 60 { return "\(s)s" }
     let m = s / 60
@@ -70,6 +77,7 @@ final class Agent: ObservableObject {
     @Published var online: String = ""
     @Published var serverFreeBytes: Double = 0
     @Published var serverTotalBytes: Double = 0
+    @Published var hasServerSpace: Bool = false
     @Published private(set) var prefs = Preferences.load()
     private var generation = UUID()
     init() { refreshLinkState() }
@@ -82,7 +90,7 @@ final class Agent: ObservableObject {
             base = configured
                 ? "\(prefs.libraryName) on \(prefs.serverName)" : "Set up your server in Settings"
         }
-        if configured && serverFreeBytes > 0 && !base.contains("free") && !base.contains("Can’t reach")
+        if configured && (hasServerSpace || serverFreeBytes > 0) && !base.contains("free") && !base.contains("Can’t reach")
             && !base.contains("Checking")
         {
             return base + " · \(amount(serverFreeBytes)) free"
@@ -90,10 +98,10 @@ final class Agent: ObservableObject {
         return base
     }
     var lowServerSpace: Bool {
-        serverFreeBytes > 0 && (newBytes + 10_000_000_000) > serverFreeBytes
+        (hasServerSpace || serverFreeBytes > 0) && (newBytes + 10_000_000_000) > serverFreeBytes
     }
     var outOfServerSpace: Bool {
-        serverFreeBytes > 0 && newBytes > serverFreeBytes
+        (hasServerSpace || serverFreeBytes > 0) && newBytes > serverFreeBytes
     }
     var hasFutureDate: Bool {
         let fmt = DateFormatter()
@@ -143,6 +151,7 @@ final class Agent: ObservableObject {
                 online = ""
                 serverFreeBytes = 0
                 serverTotalBytes = 0
+                hasServerSpace = false
                 devices.removeAll()
                 capacities.removeAll()
                 rawVolumes.removeAll()
@@ -160,7 +169,11 @@ final class Agent: ObservableObject {
             } else if old.media != next.media && screen == .choose {
                 selectAvailable(next.media)
             }
-            if !next.scanOnConnect { pending.removeAll() }
+            if !next.scanOnConnect {
+                pending.removeAll()
+                for timer in cameraSettleTimers.values { timer.cancel() }
+                cameraSettleTimers.removeAll()
+            }
             refreshLinkState()
         }
         if screen == .idle && !pending.isEmpty { reset() } else { onShow() }
@@ -204,6 +217,7 @@ final class Agent: ObservableObject {
                 self.online = msg
                 self.serverFreeBytes = success ? free : 0
                 self.serverTotalBytes = success ? total : 0
+                self.hasServerSpace = success && res?["free"] != nil
                 self.testing = false
                 NSLog("Move & Copy connectivity check: %@", msg)
             }
@@ -216,14 +230,17 @@ final class Agent: ObservableObject {
     @Published var progress = [Double]()
     @Published var result: J = [:]
     @Published var pauseRequested = false { didSet { onMenuUpdate() } }
+    private var lastResumeAt: Date?
     @Published var confirmMovePrompt = false
     @Published var idleNotice = ""
+    @Published var ejectingDevices = Set<String>() { didSet { onMenuUpdate() } }
     func togglePause() {
         guard let p = process, p.isRunning, screen == .transfer,
             ["Copying", "Paused"].contains(status.str("phase"))
         else { return }
         if kill(p.processIdentifier, pauseRequested ? SIGUSR2 : SIGUSR1) == 0 {
             pauseRequested.toggle()
+            if !pauseRequested { lastResumeAt = Date() }
         }
     }
     @Published var prepare = true
@@ -291,13 +308,23 @@ final class Agent: ObservableObject {
                     gen.appliesPreferredTrackTransform = true
                     gen.maximumSize = CGSize(width: 220, height: 220)
                     let sem = DispatchSemaphore(value: 0)
+                    let thumbLock = NSLock()
+                    var generated: NSImage?
                     gen.generateCGImageAsynchronously(for: .zero) { image, _, _ in
                         if let image {
-                            thumb = NSImage(cgImage: image, size: .zero)
+                            let img = NSImage(cgImage: image, size: .zero)
+                            thumbLock.lock()
+                            generated = img
+                            thumbLock.unlock()
                         }
                         sem.signal()
                     }
-                    _ = sem.wait(timeout: .now() + 5)
+                    if sem.wait(timeout: .now() + 5) == .timedOut {
+                        gen.cancelAllCGImageGeneration()
+                    }
+                    thumbLock.lock()
+                    thumb = generated
+                    thumbLock.unlock()
                 } else if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
                     let image = CGImageSourceCreateThumbnailAtIndex(
                         source, 0,
@@ -325,10 +352,12 @@ final class Agent: ObservableObject {
         run(["eject"], volume)
     }
     func ejectDevice(_ v: J) {
-        guard !busy && !committing && v.flag("card") else { return }
-        guard devices[key(for: v)] != nil else { return }
+        let k = key(for: v)
+        guard !busy && !committing && v.flag("card") && !ejectingDevices.contains(k) else { return }
+        guard devices[k] != nil else { return }
         let label = deviceTitle(v)
         idleNotice = ""
+        ejectingDevices.insert(k)
         DispatchQueue.global(qos: .utility).async { [weak self, prefs] in
             let p = Self.worker(["eject"], prefs: prefs)
             let writer = Pipe()
@@ -350,8 +379,9 @@ final class Agent: ObservableObject {
                     ok = true
                 }
             }
-            if !ok {
-                DispatchQueue.main.async {
+            DispatchQueue.main.async {
+                self?.ejectingDevices.remove(k)
+                if !ok {
                     self?.idleNotice = "Couldn’t eject \(label). Eject in Finder before disconnecting."
                 }
             }
@@ -459,7 +489,7 @@ final class Agent: ObservableObject {
     var allBytes: Double {
         groups.flatMap { $0.files }.reduce(0) { $0 + (($1["sig"] as? [NSNumber])?[2].doubleValue ?? 0) }
     }
-    var busy: Bool { screen == .scan || screen == .transfer || ejecting }
+    var busy: Bool { screen == .scan || screen == .transfer || ejecting || !ejectingDevices.isEmpty }
     var available: Bool {
         !chosen.isEmpty && !(selected.photosOn && !pics.isEmpty && !doc.str("photoError").isEmpty)
             && !(selected.videosOn && !movies.isEmpty && !doc.str("videoError").isEmpty)
@@ -601,7 +631,7 @@ final class Agent: ObservableObject {
     private func autoTrigger(_ k: String) {
         cameraSettleTimers[k]?.cancel()
         cameraSettleTimers[k] = nil
-        guard let dev = devices[k] else { return }
+        guard prefs.scanOnConnect, let dev = devices[k] else { return }
         if screen == .idle && !settings {
             scan(dev)
         } else {
@@ -647,6 +677,9 @@ final class Agent: ObservableObject {
                     self.scan(dev)
                     return
                 }
+                if self.screen == .done && self.key(for: self.volume) == k {
+                    self.reviews[k] = nil
+                }
                 if auto {
                     let expected = max(1, Int(dev.num("expected_slots")))
                     let mounted = self.slotCount(dev)
@@ -680,7 +713,19 @@ final class Agent: ObservableObject {
         if volumeContainsMount(volume, path: path) { sourceDisconnected = true }
         if volumeContainsMount(volume, path: path) {
             if screen == .choose {
-                reset()
+                if settings {
+                    doc = [:]
+                    volume = [:]
+                    detail = ""
+                    receipt = ""
+                    status = [:]
+                    confirmMovePrompt = false
+                    thumbnailGeneration = UUID()
+                    thumbnails = []
+                    screen = .idle
+                } else {
+                    reset()
+                }
             } else if screen == .scan || screen == .transfer {
                 if !committing { cancel() }
                 if !committing {
@@ -707,6 +752,11 @@ final class Agent: ObservableObject {
     }
     func reset() {
         guard !committing && !ejecting else { return }
+        let prevKey = key(for: volume)
+        if !prevKey.isEmpty {
+            cameraSettleTimers[prevKey]?.cancel()
+            cameraSettleTimers[prevKey] = nil
+        }
         cancel()
         screen = .idle
         doc = [:]
@@ -730,6 +780,8 @@ final class Agent: ObservableObject {
     func scan(_ v: J) {
         let k = key(for: v)
         guard !settings && !busy && !committing, let live = devices[k] else { return }
+        cameraSettleTimers[k]?.cancel()
+        cameraSettleTimers[k] = nil
         reviews[k] = nil
         lastSelection[k] = nil
         settings = false
@@ -761,6 +813,8 @@ final class Agent: ObservableObject {
     func review(_ v: J, choice: Mode? = nil) {
         let k = key(for: v)
         guard !settings && !busy && !committing, let device = devices[k] else { return }
+        cameraSettleTimers[k]?.cancel()
+        cameraSettleTimers[k] = nil
         guard let saved = reviews[k] else {
             scan(device)
             return
@@ -846,9 +900,14 @@ final class Agent: ObservableObject {
         case "ejected": endEject(true)
         case "progress":
             if row.str("phase") == "Paused" {
+                if let resumed = lastResumeAt, Date().timeIntervalSince(resumed) < 1.0 {
+                    // Ignore delayed Paused event already in flight when user pressed Resume.
+                    return
+                }
                 pauseRequested = true
             } else if row.str("phase") != "Copying" {
                 pauseRequested = false
+                lastResumeAt = nil
             }
             if row.str("phase") == "Copying", row.num("speed") > 0 {
                 progress = Array((progress + [row.num("speed")]).suffix(65))
@@ -856,16 +915,23 @@ final class Agent: ObservableObject {
             status = row
         case "receipt": receipt = row.str("receipt")
         case "scan":
+            let k = key(for: volume)
+            if let live = devices[k], slotCount(live) != slotCount(volume) {
+                release()
+                scan(live)
+                return
+            }
             doc = row["doc"] as? J ?? [:]
             if let sp = doc["serverSpace"] as? J {
-                let free = sp.num("free")
+                if sp["free"] != nil {
+                    serverFreeBytes = sp.num("free")
+                    hasServerSpace = true
+                }
                 let total = sp.num("total")
-                if free > 0 { serverFreeBytes = free }
                 if total > 0 { serverTotalBytes = total }
             }
             selectAvailable(selected)
             loadFilm()
-            let k = key(for: volume)
             if groups.isEmpty {
                 reviews[k] = nil
                 lastSelection[k] = nil
@@ -908,6 +974,7 @@ final class Agent: ObservableObject {
             confirmMovePrompt = false
             screen = .done
             refreshLinkState()
+            awaiting = awaiting && row.str("lightroomError").isEmpty
             followUp()
             if shouldEject { eject() }
             if prefs.sound { NSSound(named: "Glass")?.play() }

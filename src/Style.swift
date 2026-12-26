@@ -2,9 +2,10 @@ import AppKit
 import SwiftUI
 
 let blue = Color(red: 0.015, green: 0.45, blue: 0.975)
+let linkBlue = Color.accentColor
 let ink = Color(nsColor: .labelColor)
 let muted = Color(nsColor: .secondaryLabelColor)
-let green = Color(red: 0.04, green: 0.62, blue: 0.31)
+let green = Color(nsColor: .systemGreen)
 
 struct CardShape: Shape {
     func path(in r: CGRect) -> Path {
@@ -61,13 +62,14 @@ extension CardShape {
 struct ButtonLook: ButtonStyle {
     var primary = false
     var height: CGFloat = 32
+    @Environment(\.isEnabled) private var isEnabled
     func makeBody(configuration: Configuration) -> some View {
         configuration.label.font(.system(size: 13, weight: primary ? .semibold : .medium))
             .foregroundStyle(primary ? .white : ink)
             .padding(.horizontal, 14).frame(maxWidth: .infinity).frame(height: height)
             .background(Capsule().fill(primary ? blue : Color.primary.opacity(0.075)))
             .overlay(Capsule().stroke(.black.opacity(0.04), lineWidth: 0.7))
-            .opacity(configuration.isPressed ? 0.66 : 1).contentShape(Capsule())
+            .opacity(!isEnabled ? 0.45 : configuration.isPressed ? 0.66 : 1).contentShape(Capsule())
     }
 }
 struct Glass: ViewModifier {

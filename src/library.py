@@ -400,17 +400,16 @@ def folder(path, make=False, base="."):
 
 @contextlib.contextmanager
 def _open_sorted_file(parent, name):
+    target_base = "."
     try:
         with folder(parent, base=".") as fd:
-            s = fingerprint(os.stat(name, dir_fd=fd, follow_symlinks=False))
-            yield fd, s
-            return
+            fingerprint(os.stat(name, dir_fd=fd, follow_symlinks=False))
     except FileNotFoundError:
         cold = _cold_root()
         if not cold or not (parent == SORTED or parent.startswith(SORTED + "/")):
             raise
-    cold = _cold_root()
-    with folder(parent, base=cold) as fd:
+        target_base = cold
+    with folder(parent, base=target_base) as fd:
         s = fingerprint(os.stat(name, dir_fd=fd, follow_symlinks=False))
         yield fd, s
 

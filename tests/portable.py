@@ -129,6 +129,30 @@ class PortableCatalog(unittest.TestCase):
                 self.pack()
         self.assertEqual(list(self.dest.iterdir()), [])
 
+    def test_empty_smart_preview_rejected(self):
+        smart = self.source / (self.file.stem + " Smart Previews.lrdata") / "A" / "A123"
+        smart.mkdir(parents=True)
+        (smart / (self.uid + ".dng")).write_bytes(b"")
+        with self.assertRaisesRegex(ValueError, "Not a standalone|Incomplete|non-empty|Export|Smart Preview"):
+            catalog.inspect(self.file)
+
+    def test_orphan_video_row_left_join_rejected(self):
+        with sqlite3.connect(self.file) as db:
+            db.execute("INSERT INTO Adobe_images VALUES (99, 999, 'VIDEO')")
+        with self.assertRaisesRegex(ValueError, "photos only"):
+            catalog.inspect(self.file)
+
+    def test_unreadable_lrcat_data_dir_raises(self):
+        sub = self.data / "private"
+        sub.mkdir()
+        (sub / "000002.sst").write_bytes(b"x")
+        sub.chmod(0o000)
+        try:
+            with self.assertRaises(PermissionError):
+                catalog.inspect(self.file)
+        finally:
+            sub.chmod(0o700)
+
 
 if __name__ == "__main__":
     unittest.main()

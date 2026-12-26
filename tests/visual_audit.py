@@ -50,7 +50,8 @@ harness_body = r"""
             let expected = min(screenH - 18, max(120, fit))
             print("PANEL", name, "fit=\(fit)", "panel=\(self.panel.frame.size)", "expected=\(expected)")
             if checkResize && abs(self.panel.frame.height - expected) > 1 {
-                print("HEIGHT_MISMATCH", name, "panel=\(self.panel.frame.height)", "expected=\(expected)", "fit=\(fit)")
+                fputs("HEIGHT_MISMATCH \(name) panel=\(self.panel.frame.height) expected=\(expected) fit=\(fit)\n", stderr)
+                exit(1)
             }
             if let image = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
                 view.cacheDisplay(in: view.bounds, to: image)
@@ -97,8 +98,9 @@ harness_body = r"""
             updateStatusItem()
             let gotTitle = item.button?.attributedTitle.string ?? ""
             print("STATUS", label, "title=\(gotTitle.debugDescription)", "expected=\(expectTitle.debugDescription)")
-            if gotTitle != expectTitle {
-                print("STATUS_MISMATCH", label, "got=\(gotTitle.debugDescription)", "expected=\(expectTitle.debugDescription)")
+            if gotTitle != expectTitle || item.button?.image == nil {
+                fputs("STATUS_MISMATCH \(label) got=\(gotTitle.debugDescription) expected=\(expectTitle.debugDescription)\n", stderr)
+                exit(1)
             }
         }
 
@@ -439,7 +441,7 @@ harness_body = r"""
                 snapPanel("16_transfer_sorting")
                 model.status = [
                     "phase": "Verifying on demo-nas",
-                    "fraction": 0.50,
+                    "fraction": 28.0 / 57.0,
                     "verified": 28,
                     "count": 57,
                     "file": "DSC09876_VeryLongShootName_Portrait_HDR.ARW",
@@ -450,7 +452,7 @@ harness_body = r"""
                 snapPanel("17_transfer_verifying")
                 model.status = [
                     "phase": "Rechecking originals",
-                    "fraction": 0.72,
+                    "fraction": 3_200_000_000.0 / 4_550_000_000.0,
                     "bytes": 3_200_000_000.0,
                     "total": 4_550_000_000.0,
                     "speed": 265_000_000.0,
@@ -463,7 +465,7 @@ harness_body = r"""
                 model.committing = true
                 model.status = [
                     "phase": "Removing verified originals",
-                    "fraction": 0.80,
+                    "fraction": 46.0 / 57.0,
                     "removed": 46,
                     "count": 57,
                     "file": "DSC09876.ARW",
@@ -482,7 +484,9 @@ harness_body = r"""
                 model.ejected = false
                 model.ejecting = false
                 model.ejectError = ""
-                model.receipt = "/tmp/sample-receipt.jsonl"
+                let sampleReceipt = FileManager.default.temporaryDirectory.appendingPathComponent("mc-audit-sample-receipt.jsonl")
+                try? "{\"complete\":true}\n".write(to: sampleReceipt, atomically: true, encoding: .utf8)
+                model.receipt = sampleReceipt.path
                 model.result = [
                     "count": 10, "new": 8, "existing": 2, "removed": 0,
                     "bytes": 4_550_000_000.0, "elapsed": 38.4, "videos": 2,

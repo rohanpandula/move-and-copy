@@ -21,6 +21,7 @@ final class LaptopPackages: ObservableObject {
     // Do not reopen every old export every 30 seconds. A new catalog file
     // invalidates the in-memory shortcut. Stored tokens also survive relaunches.
     private var processed = [URL: Date]()
+    private var failedTokens = Set<String>()
     private var scanning = false
     private let store: UserDefaults
     private var enabled: Bool { timer != nil }
@@ -41,6 +42,7 @@ final class LaptopPackages: ObservableObject {
         timer = nil
         generation = UUID()
         previous.removeAll()
+        failedTokens.removeAll()
         watchStatus = ""
         if watch {
             timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.poll()
@@ -118,6 +120,7 @@ final class LaptopPackages: ObservableObject {
                 self.progress = ""
                 self.problem = result.str("message")
                 if !result.str("path").isEmpty {
+                    self.failedTokens.remove(token)
                     self.finished = URL(fileURLWithPath: result.str("path"))
                     if url.deletingLastPathComponent().deletingLastPathComponent().standardizedFileURL
                         == self.exports.standardizedFileURL
@@ -129,6 +132,8 @@ final class LaptopPackages: ObservableObject {
                         self.info = [:]
                     }
                     if automatic { self.watchStatus = "" }
+                } else if automatic {
+                    self.failedTokens.insert(token)
                 }
             }
         }
@@ -140,6 +145,7 @@ final class LaptopPackages: ObservableObject {
         let id = generation
         let known = previous
         let done = processed
+        let failed = failedTokens
         DispatchQueue.global(qos: .utility).async {
             var observed = [URL: String]()
             var completed = [URL: Date]()
@@ -171,6 +177,10 @@ final class LaptopPackages: ObservableObject {
                     }
                     if self.store.bool(forKey: "packaged." + token) {
                         completed[catalog] = date
+                        continue
+                    }
+                    if failed.contains(token) {
+                        status = name + " · Packaging failed. Fix or re-export to retry."
                         continue
                     }
                     if self.fm.fileExists(atPath: zip.path) {
@@ -247,7 +257,8 @@ struct LaptopPane: View {
             if let file = jobs.finished {
                 HStack {
                     Label {
-                        Text("Verified · " + file.lastPathComponent).lineLimit(1).truncationMode(.middle)
+                        Text((jobs.source != nil ? "Last packaged · " : "Verified · ") + file.lastPathComponent)
+                            .lineLimit(1).truncationMode(.middle)
                     } icon: {
                         Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
                     }

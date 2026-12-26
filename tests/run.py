@@ -1093,7 +1093,7 @@ class Tests(unittest.TestCase):
             },
         ]
         m = e._parse_usb_storage_tree(tree)
-        cam_id = "usb:054c:0fc9:CFB7A014BBA5"
+        cam_id = "usb:054c:0fc9:CFB7A014BBA5:17825792"
         for disk_name, lun in (("disk8", 0), ("disk8s1", 0), ("disk9", 1), ("disk9s1", 1), ("disk10", 2), ("disk10s1", 2)):
             self.assertEqual(m[disk_name]["usb_id"], cam_id)
             self.assertEqual(m[disk_name]["product"], "ILCE-7RM6")
@@ -1101,10 +1101,30 @@ class Tests(unittest.TestCase):
             self.assertTrue(m[disk_name]["is_camera_usb"])
             self.assertEqual(m[disk_name]["whole_disks"], ["disk10", "disk8", "disk9"])
         # SSD behind Apple USB3.1 Hub must bind to SSK SSD, NOT the hub.
-        self.assertEqual(m["disk6"]["usb_id"], "usb:152d:0583:SSK12345")
+        self.assertEqual(m["disk6"]["usb_id"], "usb:152d:0583:SSK12345:35655680")
         self.assertEqual(m["disk6s1"]["product"], "Portable SSD")
         self.assertFalse(m["disk6s1"]["is_camera_usb"])
         self.assertEqual(m["disk6s1"]["whole_disks"], ["disk6"])
+
+        # Two separate physical cameras with identical serials on different USB ports must NOT merge.
+        two_cams = [
+            {
+                "IOObjectClass": "IOUSBHostDevice",
+                "idVendor": 0x054C, "idProduct": 0x0FC9, "USB Product Name": "ILCE-7CR",
+                "USB Serial Number": "SAME_SERIAL", "locationID": 1001,
+                "IORegistryEntryChildren": [{"BSD Name": "disk11", "IORegistryEntryChildren": [{"BSD Name": "disk11s1"}]}],
+            },
+            {
+                "IOObjectClass": "IOUSBHostDevice",
+                "idVendor": 0x054C, "idProduct": 0x0FC9, "USB Product Name": "ILCE-7CR",
+                "USB Serial Number": "SAME_SERIAL", "locationID": 2002,
+                "IORegistryEntryChildren": [{"BSD Name": "disk12", "IORegistryEntryChildren": [{"BSD Name": "disk12s1"}]}],
+            },
+        ]
+        m2 = e._parse_usb_storage_tree(two_cams)
+        self.assertNotEqual(m2["disk11s1"]["usb_id"], m2["disk12s1"]["usb_id"])
+        self.assertEqual(m2["disk11s1"]["whole_disks"], ["disk11"])
+        self.assertEqual(m2["disk12s1"]["whole_disks"], ["disk12"])
 
     def test_peek_camera_model_photo_and_sony_xml(self):
         import struct
@@ -1398,6 +1418,161 @@ class Tests(unittest.TestCase):
         remove_rows = [r for r in rem_events if r.get("phase") == "Removing verified originals"]
         self.assertEqual(len(remove_rows), 1)
         self.assertEqual((remove_rows[0].get("removed"), remove_rows[0].get("count")), (1, 1))
+
+    def test_fast_video_move_rejects_server_swap_between_quick_and_hash(self):
+        pad_len = 512 * 1024
+        free_atom = pad_len.to_bytes(4, "big") + b"free" + (b"\x00" * (pad_len - 8))
+        self.clip.write_bytes(self.clip.read_bytes() + free_atom)
+        self.vid.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(self.clip, self.vid / self.clip.name)
+        shutil.copy2(self.xml, self.vid / self.xml.name)
+        shutil.copy2(self.thumb, self.vid / self.thumb.name)
+
+        empty_home = self.base / "swap_home"
+        empty_home.mkdir()
+        e._RECEIPT_CACHE.clear()
+        outer = self
+
+        class SwappingServer(e.Server):
+            def call(self, *args):
+                res = super().call(*args)
+                if args and args[0] == "quick_many":
+                    # Replace remote clip with equal-sized different content (new inode) before hash_many.
+                    dst = outer.vid / outer.clip.name
+                    data = bytearray(dst.read_bytes())
+                    data[0] ^= 0xFF
+                    tmp = outer.vid / "swapped.tmp"
+                    tmp.write_bytes(bytes(data))
+                    os.replace(tmp, dst)
+                return res
+
+        with patch.object(e.Path, "home", return_value=empty_home), patch.dict(os.environ, MC_FAST_VIDEO_MOVE="1"):
+            doc = e.scan(self.v)
+            with self.assertRaisesRegex(e.Problem, "Video changed"), SwappingServer() as s:
+                e.transfer(doc, "video", True, s, self.base / "swap_rec.jsonl", lambda: None, timeout=0)
+        self.assertTrue(self.clip.exists())
+
+    def test_receipt_legacy_fallback_blocked_across_different_cards(self):
+        receipt_dir = self.base / "Library/Application Support/Move & Copy/Receipts"
+        receipt_dir.mkdir(parents=True, exist_ok=True)
+        # Card A copies a photo; Card B (different UUID, different mtime, same size & quick, different middle byte) moves.
+        big_a = bytearray(self.photo.read_bytes() + b"\x00" * (300 * 1024))
+        self.photo.write_bytes(bytes(big_a))
+        with patch.object(e.Path, "home", return_value=self.base):
+            doc_a = e.scan(self.v)
+            rec_a = receipt_dir / "2026-12-26_000000_carda11.jsonl"
+            with self.sorter() as s:
+                e.transfer(doc_a, "photo", False, s, rec_a, lambda: None, timeout=0)
+            # Card B has different UUID, different mtime, and a modified byte outside the 3 quick-hash regions.
+            big_b = bytearray(big_a)
+            big_b[100_000] ^= 0x55
+            self.photo.write_bytes(bytes(big_b))
+            st = self.photo.stat()
+            os.utime(self.photo, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+            card_b = dict(self.v, uuid="CARD-B-DIFFERENT")
+            e._RECEIPT_CACHE.clear()
+            with patch.object(e, "volume", lambda p: card_b.copy()):
+                doc_b = e.scan(card_b)
+                # Move on Card B must NOT trust Card A's receipt hash; full read sees mismatch & rejects!
+                with self.assertRaises(e.Problem), self.sorter() as s:
+                    e.transfer(doc_b, "photo", True, s, self.base / "cardb.jsonl", lambda: None, timeout=0)
+            self.assertTrue(self.photo.exists())
+
+    def test_lightroom_handoff_does_not_contaminate_second_copy_hash(self):
+        self.preexisting()
+        empty_home = self.base / "lr_contam_home"
+        empty_home.mkdir()
+        e._RECEIPT_CACHE.clear()
+        with patch.object(e.Path, "home", return_value=empty_home), patch.dict(os.environ, MC_PREPARE="1"):
+            doc = e.scan(self.v)
+            res1 = self.runjob(doc, "photo", move=False)
+            photo_after = next(g for g in res1["doc"]["groups"] if g["kind"] == "photo")["files"][0]
+            self.assertNotIn("hash", photo_after)
+            res2 = self.runjob(res1["doc"], "photo", move=False)
+            rows2 = [json.loads(ln) for ln in Path(res2["receipt"]).read_text().splitlines()]
+            self.assertFalse(any(r.get("source") == "card-full" for r in rows2))
+
+    def test_manifest_atomic_preserves_existing_tmp_and_respects_flags(self):
+        preexisting_tmp = self.vol / (e._CARD_MANIFEST_NAME + ".tmp")
+        preexisting_tmp.write_text("user-data")
+        doc = e.scan(self.v)
+        with self.sorter() as s:
+            e.transfer(doc, "photo", False, s, self.base / "mtmp.jsonl", lambda: None, timeout=0)
+        self.assertEqual(preexisting_tmp.read_text(), "user-data")
+        mp = self.vol / e._CARD_MANIFEST_NAME
+        self.assertTrue(mp.is_file())
+        # MC_CARD_MANIFEST=0 must not prune existing manifest on Move.
+        with patch.dict(os.environ, MC_CARD_MANIFEST="0"), self.sorter() as s:
+            e.transfer(e.scan(self.v), "photo", True, s, self.base / "moptout.jsonl", lambda: None, timeout=0)
+        self.assertTrue(mp.is_file())
+        # Non-card drive (card=False) must not have a manifest written.
+        mp.unlink()
+        self.photo.write_bytes(Photo.read_bytes())
+        ssd_v = dict(self.v, card=False)
+        with patch.object(e, "volume", lambda p: ssd_v.copy()), self.sorter() as s:
+            e.transfer(e.scan(ssd_v), "photo", False, s, self.base / "mssd.jsonl", lambda: None, timeout=0)
+        self.assertFalse(mp.exists())
+
+    def test_close_stage_preserves_visible_files(self):
+        stage_dir = self.vol / "MC-Recovery-test"
+        stage_dir.mkdir()
+        (stage_dir / ".DS_Store").write_bytes(b"meta")
+        (stage_dir / "keep.jpg").write_bytes(b"precious")
+        pfd = os.open(self.vol, os.O_RDONLY | os.O_DIRECTORY)
+        sfd = os.open(stage_dir, os.O_RDONLY | os.O_DIRECTORY)
+        e._close_stage(pfd, "MC-Recovery-test", sfd)
+        self.assertTrue((stage_dir / "keep.jpg").exists())
+
+    def test_unassigned_media_held_for_review(self):
+        (self.vol / "DCIM/orphan.xmp").write_text("<x:xmpmeta/>")
+        doc = e.inventory(self.v)
+        self.assertTrue(any("orphan.xmp" in item for item in doc["held"]))
+
+    def test_checkpoint_ignores_camera_model_change(self):
+        v_before = dict(self.v, camera="RICOH GR III")
+        v_after = dict(self.v, camera="")
+        with patch.object(e, "volume", return_value=v_after):
+            e.checkpoint(v_before)
+
+    def test_sibling_eject_failure_reports_error(self):
+        self.v.update(card=True, node="disk8s1", usb_group="usb:054c:0fc9:TEST:1001")
+        fake_map = {"disk8s1": {"usb_id": "usb:054c:0fc9:TEST:1001", "whole_disks": ["disk8", "disk9"]}}
+
+        def fake_run(cmd, **kw):
+            if cmd[-1] == "disk9":
+                return subprocess.CompletedProcess(cmd, 1)
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with (
+            patch.object(e.sys, "argv", ["worker", "eject"]),
+            patch.object(e.sys.stdin, "readline", return_value=json.dumps(self.v)),
+            patch.object(e, "_usb_storage_map", return_value=fake_map),
+            patch.object(e.subprocess, "run", side_effect=fake_run),
+        ):
+            with self.assertRaisesRegex(e.Problem, "Couldn’t eject all slots"):
+                e.main()
+
+    def test_open_sorted_file_hot_to_cold_no_runtime_error(self):
+        import library
+        from contextlib import chdir
+
+        cold = self.base / "cold_mig"
+        cold_jpg = cold / "sorted/2026-12-06/jpg"
+        cold_jpg.mkdir(parents=True)
+        (cold_jpg / "renamed.jpg").write_bytes(self.photo.read_bytes())
+        self.preexisting()
+        with chdir(self.remote), patch.dict(os.environ, {"MC_COLD_ROOT": str(cold)}):
+            with self.assertRaises(FileNotFoundError):
+                with library._open_sorted_file("sorted/2026-12-06/jpg", "renamed.jpg"):
+                    raise FileNotFoundError("simulated caller error")
+
+    def test_zero_quicktime_date_falls_back_to_media_create_date(self):
+        meta = {
+            "QuickTime:CreateDate": "0000:00:00 00:00:00",
+            "QuickTime:MediaCreateDate": "2026:12:20 14:00:00",
+            "QuickTime:TimeZone": "-08:00",
+        }
+        self.assertEqual(e.date_for(meta, "video"), "2026-12-20")
 
 
 if __name__ == "__main__":

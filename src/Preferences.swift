@@ -79,8 +79,11 @@ struct Preferences: Equatable {
     }
 
     var identifiers: String { excluded.sorted().joined(separator: ",") }
+    var hostName: String {
+        host.components(separatedBy: "@").last ?? ""
+    }
     var serverName: String {
-        let name = host.components(separatedBy: "@").last ?? ""
+        let name = hostName
         guard !name.isEmpty else { return "your server" }
         let display = (name == name.lowercased() && name.allSatisfy(\.isLetter))
             ? name.prefix(1).uppercased() + name.dropFirst()

@@ -70,11 +70,29 @@ struct ExternalDrive: Identifiable {
     }
 }
 
+final class SettingsRouter: ObservableObject {
+    @Published var page: SettingsPage
+    init(_ page: SettingsPage = .general) { self.page = page }
+}
+
 struct SettingsView: View {
     @State var draft: Preferences
-    @State var page: SettingsPage
+    @ObservedObject var router: SettingsRouter
     var readOnly = false
     let finish: (Preferences?) -> Void
+    init(draft: Preferences, page: SettingsPage, readOnly: Bool = false, finish: @escaping (Preferences?) -> Void) {
+        _draft = State(initialValue: draft)
+        self.router = SettingsRouter(page)
+        self.readOnly = readOnly
+        self.finish = finish
+    }
+    init(draft: Preferences, router: SettingsRouter, readOnly: Bool = false, finish: @escaping (Preferences?) -> Void) {
+        _draft = State(initialValue: draft)
+        self.router = router
+        self.readOnly = readOnly
+        self.finish = finish
+    }
+    private var page: SettingsPage { router.page }
     @State private var presets = PresetOptions.load()
     @State private var originalPresets = PresetOptions.load()
     @State private var error = ""
@@ -115,7 +133,7 @@ struct SettingsView: View {
                         }
                         Spacer()
                     }.padding(.horizontal, 18).padding(.top, 22)
-                    List(pages, id: \.self, selection: $page) { p in
+                    List(pages, id: \.self, selection: $router.page) { p in
                         Label {
                             Text(p.rawValue)
                         } icon: {
@@ -127,6 +145,11 @@ struct SettingsView: View {
                 Divider()
                 VStack(alignment: .leading, spacing: 0) {
                     Text(page.rawValue).font(.title2.bold()).padding(.horizontal, 22).padding(.top, 20)
+                    if readOnly && ![SettingsPage.history, .health].contains(page) {
+                        Label("Transfer in progress — preference changes are locked.", systemImage: "lock.fill")
+                            .font(.callout).foregroundStyle(.secondary)
+                            .padding(.horizontal, 22).padding(.top, 6)
+                    }
                     Form {
                         switch page {
                         case .history, .health:
@@ -163,7 +186,7 @@ struct SettingsView: View {
         .onChange(of: draft) { error = "" }
         .onChange(of: newID) { error = "" }
         .onChange(of: draft.route) { testResult = "" }
-        .onChange(of: page, initial: true) { if page == .drives { refresh() } }
+        .onChange(of: router.page, initial: true) { if page == .drives { refresh() } }
     }
 
     private func save() {
@@ -196,15 +219,21 @@ struct SettingsView: View {
     }
 
     @ViewBuilder private var general: some View {
-        Section("Startup") {
+        Section {
             Toggle("Open Move & Copy at login", isOn: $login)
             if SMAppService.mainApp.status == .requiresApproval {
                 Button("Approve in Login Items…") { SMAppService.openSystemSettingsLoginItems() }
             }
             Toggle("Scan connected drives when the app opens", isOn: $draft.scanAtLaunch)
             Toggle("Scan new drives when connected", isOn: $draft.scanOnConnect)
+        } header: {
+            Text("Startup")
+        } footer: {
+            Text(
+                "With automatic scanning off, choose Scan from the menu bar. Every transfer waits for your approval."
+            )
         }
-        Section {
+        Section("Media") {
             Picker("Default selection", selection: $draft.media) {
                 Text("Photos").tag(Mode.photos)
                 Text("Videos").tag(Mode.videos)
@@ -214,12 +243,6 @@ struct SettingsView: View {
                 Text("Entire drive").tag(false)
                 Text("DCIM and PRIVATE only").tag(true)
             }
-        } header: {
-            Text("Media")
-        } footer: {
-            Text(
-                "With automatic scanning off, choose Scan from the menu bar. Every transfer waits for your approval."
-            )
         }
         Section("After a successful transfer") {
             Toggle("Eject camera cards after a full import", isOn: $draft.ejectCamera)
@@ -252,7 +275,7 @@ struct SettingsView: View {
         }
         Section {
             HStack {
-                Button("Test connection") { test() }.disabled(testing)
+                Button("Test Connection") { test() }.disabled(testing)
                 if testing { ProgressView().controlSize(.small) }
                 if !testResult.isEmpty {
                     Label(
@@ -306,7 +329,7 @@ struct SettingsView: View {
             field("Photo inbox", "incoming", $draft.inbox)
             field("Sorted library", "sorted", $draft.sorted)
             field("Video folder", "video", $draft.clips)
-            Button("Restore folder names") {
+            Button("Restore Folder Names") {
                 draft.inbox = "incoming"
                 draft.sorted = "sorted"
                 draft.clips = "video"
@@ -354,7 +377,7 @@ struct SettingsView: View {
             Text("Originals")
         } footer: {
             Text(
-                "Copy only hides Move. Move removes selected originals, including duplicates, after the whole batch passes SHA-256 verification. Turning off re-read skips only the second card read while keeping upload and server SHA-256 verification. A sorter timeout keeps originals in place."
+                "Copy only hides Move. Move removes selected originals after server SHA-256 verification. Turning off re-read skips the second full card read; Fast Move and portable manifests use sampled card checks paired with server SHA-256. A sorter timeout keeps originals in place."
             )
         }
         Section("Progress") {
@@ -366,7 +389,7 @@ struct SettingsView: View {
             Toggle("Show time remaining", isOn: $draft.eta)
         }
         Section {
-            Button("Show receipts in Finder") {
+            Button("Show Receipts in Finder") {
                 let url = Self.support.appendingPathComponent("Move & Copy/Receipts")
                 do {
                     try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
@@ -403,7 +426,7 @@ struct SettingsView: View {
                 Text("No external media connected.").foregroundStyle(.secondary)
             }
             HStack {
-                Button("Refresh drives") { refresh() }.disabled(refreshing)
+                Button("Refresh Drives") { refresh() }.disabled(refreshing)
                 if refreshing { ProgressView().controlSize(.small) }
             }
         } header: {
@@ -423,7 +446,7 @@ struct SettingsView: View {
                             .textSelection(.enabled)
                     }
                     Spacer()
-                    Button("Remove") {
+                    Button("Stop Ignoring") {
                         draft.excluded.remove(id)
                         draft.driveNames.removeValue(forKey: id)
                     }
@@ -487,6 +510,12 @@ struct SettingsView: View {
                 Text(
                     "For new RAW files without saved edits. Open Lightroom Classic to refresh the list of installed presets."
                 )
+            }
+        } else {
+            Section {
+                Text("Current library isn’t linked to FTPDropbox. Configure the matching server and library path to enable Lightroom preview and preset options.")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         Section("FTPDropbox plug-in") {

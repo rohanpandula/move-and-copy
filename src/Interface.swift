@@ -39,9 +39,11 @@ struct Panel: View {
                     .middle)
 
                 Text(
-                    quantity(m.pics.count, "photo") + " · " + quantity(m.movies.count, "video")
-                        + (m.allBytes > 0 ? " · " + amount(m.allBytes) : "")
-                        + (m.slotCount(m.volume) > 1 ? " · \(m.slotCount(m.volume)) cards" : "")
+                    m.groups.isEmpty
+                        ? (m.slotCount(m.volume) > 1 ? "\(m.slotCount(m.volume)) cards" : "Ready")
+                        : (quantity(m.pics.count, "photo") + " · " + quantity(m.movies.count, "video")
+                            + (m.allBytes > 0 ? " · " + amount(m.allBytes) : "")
+                            + (m.slotCount(m.volume) > 1 ? " · \(m.slotCount(m.volume)) cards" : ""))
                 ).note()
             }
             Spacer()
@@ -90,19 +92,25 @@ struct Panel: View {
                                         }
                                     }
                                     Spacer()
-                                    Text(m.reviews[k] == nil ? "Scan" : "Review").foregroundStyle(blue)
+                                    Text(m.reviews[k] == nil ? "Scan" : "Review").foregroundStyle(linkBlue)
                                 }
                                 .frame(minHeight: 32).contentShape(Rectangle())
                             }.buttonStyle(.plain)
                             if v.flag("card") {
-                                Button {
-                                    m.ejectDevice(v)
-                                } label: {
-                                    Image(systemName: "eject.fill").font(.system(size: 11)).foregroundStyle(muted)
-                                        .frame(width: 24, height: 24)
-                                        .background(Color.primary.opacity(0.06), in: Circle())
-                                }.buttonStyle(.plain).help("Eject \(m.deviceTitle(v))")
-                                    .accessibilityLabel("Eject \(m.deviceTitle(v))")
+                                if m.ejectingDevices.contains(k) {
+                                    ProgressView().controlSize(.small).frame(width: 24, height: 24)
+                                } else {
+                                    Button {
+                                        m.ejectDevice(v)
+                                    } label: {
+                                        Image(systemName: "eject.fill").font(.system(size: 11)).foregroundStyle(muted)
+                                            .frame(width: 24, height: 24)
+                                            .background(Color.primary.opacity(0.06), in: Circle())
+                                    }.buttonStyle(.plain).help("Eject \(m.deviceTitle(v))")
+                                        .accessibilityLabel("Eject \(m.deviceTitle(v))")
+                                }
+                            } else {
+                                Color.clear.frame(width: 24, height: 24)
                             }
                         }.insetBox()
                     }
@@ -120,9 +128,9 @@ struct Panel: View {
                 Menu("More") {
                     Button("Prepare for Laptop…") { m.open(.laptop) }
                     Divider()
-                    Button("Refresh drives") { m.discover() }
-                    Button("Check server") { m.health() }
-                    Button("Show receipts in Finder") { revealReceipts() }
+                    Button("Refresh Drives") { m.discover() }
+                    Button("Check Server") { m.health() }
+                    Button("Show Receipts in Finder") { revealReceipts() }
                 }.menuStyle(.borderlessButton).fixedSize().opacity(0.62)
 
                 Spacer()
@@ -207,10 +215,10 @@ struct Panel: View {
                 expanded.toggle()
             } label: {
                 HStack {
-                    Text(expanded ? "Hide files" : "Show files")
+                    Text(expanded ? "Hide Files" : "Show Files")
                     Spacer()
                     Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                }.foregroundStyle(blue).frame(height: 29).contentShape(Rectangle())
+                }.foregroundStyle(linkBlue).frame(height: 29).contentShape(Rectangle())
             }.buttonStyle(.plain)
             if expanded {
                 let filtered = m.chosen.filter { g in
@@ -286,6 +294,7 @@ struct Panel: View {
             ForEach(0..<min(5, m.groups.count), id: \.self) { i in
                 let video = m.groups[i].str("kind") == "video"
                 let overflow = i == 4 && m.groups.count > 5
+                let hasThumb = i < m.thumbnails.count && m.thumbnails[i] != nil
                 ZStack {
                     Color.primary.opacity(0.065)
                     if i < m.thumbnails.count, let pic = m.thumbnails[i] {
@@ -298,7 +307,7 @@ struct Panel: View {
                     }
                     if overflow {
                         Color.black.opacity(0.48)
-                        Text("+\(m.groups.count-5)").foregroundStyle(.white).bold()
+                        Text("+\(m.groups.count - (hasThumb ? 5 : 4))").foregroundStyle(.white).bold()
                     }
                 }.overlay(alignment: .bottomTrailing) {
                     if video && !overflow {
@@ -344,7 +353,7 @@ struct Panel: View {
                     m.begin(false)
                 }
             } label: {
-                Text(label).fontWeight(.semibold).frame(maxWidth: .infinity).frame(height: 34).contentShape(
+                Text(label).fontWeight(.semibold).frame(maxWidth: .infinity).frame(height: 32).contentShape(
                     Rectangle())
             }.buttonStyle(.plain)
             if canMove {
@@ -371,7 +380,7 @@ struct Panel: View {
                     }
                 } label: {
                     Image(systemName: "chevron.down").font(.system(size: 12, weight: .bold)).frame(
-                        width: 36, height: 34
+                        width: 36, height: 32
                     ).contentShape(Rectangle())
                 }.menuStyle(.borderlessButton).menuIndicator(.hidden).frame(width: 37).padding(.trailing, 3)
                     .help("Copy or Move").accessibilityLabel("Copy or Move")
@@ -420,7 +429,7 @@ struct Panel: View {
                         Text(m.prefs.library).note().textSelection(.enabled)
                         destinations
                     } else {
-                        pathSummary(m.chosen.map { folder($0) }, label: "Final folder")
+                        pathSummary(m.chosen.map { folder($0) }, label: unknown ? "Planned folder" : "Final folder")
                         if m.selected.photosOn && !m.pics.isEmpty && m.linked {
                             Divider()
                             HStack(spacing: 9) {
@@ -458,12 +467,15 @@ struct Panel: View {
                 Text("No eligible photos or videos found.").note()
             }
             if let excluded = m.doc["held"] as? [String], !excluded.isEmpty {
-                Button(held ? "Hide skipped files" : "\(excluded.count) skipped for review") {
+                Button(held ? "Hide Skipped Files" : "\(excluded.count) Skipped for Review") {
                     held.toggle()
                 }.buttonStyle(.plain).foregroundStyle(.orange)
                 if held {
-                    ScrollView { Text(excluded.joined(separator: "\n")).note().textSelection(.enabled) }
-                        .frame(height: 72)
+                    ScrollView {
+                        Text(excluded.joined(separator: "\n")).note().textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: min(96, CGFloat(excluded.count) * 18 + 6))
                 }
             }
             if !m.pending.isEmpty {
@@ -477,7 +489,7 @@ struct Panel: View {
                     ).font(.system(size: 12)).foregroundStyle(.red)
                 } else if m.lowServerSpace {
                     Label(
-                        "Low space on \(m.prefs.serverName): \(amount(m.serverFreeBytes)) free for \(amount(m.newBytes)) new.",
+                        "Low space on \(m.prefs.serverName): about \(amount(max(0, m.serverFreeBytes - m.newBytes))) will remain after copying.",
                         systemImage: "exclamationmark.triangle"
                     ).font(.system(size: 12)).foregroundStyle(.orange)
                 }
@@ -514,6 +526,7 @@ struct Panel: View {
             }
             HStack(spacing: 9) {
                 if m.groups.isEmpty {
+                    Button("Scan Again") { m.scan(m.volume) }.buttonStyle(ButtonLook())
                     Button("Done") { m.reset() }.buttonStyle(ButtonLook(primary: true))
                 } else {
                     Button("Not Now") { m.reset() }.buttonStyle(ButtonLook()).frame(width: 112)
@@ -704,22 +717,32 @@ struct Panel: View {
                     if row.num("count") > 0 && row["removed"] != nil {
                         return "\(Int(row.num("removed"))) of \(Int(row.num("count"))) removed"
                     }
+                    if m.screen == .scan && !row.str("file").isEmpty {
+                        return row.str("file")
+                    }
                     return ""
                 }()
-                heading(leftLabel, String(format: "%.0f%%", percent * 100))
+                HStack(spacing: 8) {
+                    Text(leftLabel).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    Text(String(format: "%.0f%%", percent * 100)).note().monospacedDigit()
+                }
             } else {
                 ProgressView().controlSize(.small)
             }
             if m.screen == .transfer {
                 if phase == "Rechecking originals" {
-                    HStack {
-                        glyph("checkmark.shield", muted)
-                        Text("Verified on " + m.prefs.serverName)
-                        Spacer()
-                        Text("Complete").note()
-                    }
+                    Text("Server verified. Rechecking originals.").note()
                 }
                 if details {
+                    if !row.str("file").isEmpty {
+                        Text(row.str("file")).lineLimit(1).truncationMode(.middle).fontWeight(.medium)
+                    }
+                    if !row.str("path").isEmpty {
+                        Text(m.prefs.libraryName + "/" + row.str("path")).font(
+                            .system(size: 12, design: .monospaced)
+                        ).foregroundStyle(muted).lineLimit(1).truncationMode(.middle)
+                    }
                     if phase == "Copying", !row.str("bottleneck").isEmpty {
                         HStack {
                             glyph("gauge.with.dots.needle.50percent", muted)
@@ -749,7 +772,7 @@ struct Panel: View {
                 HStack(spacing: 14) {
                     Button(details ? "Hide Details" : "Show Details") { details.toggle() }
                         .buttonStyle(.plain)
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(linkBlue)
                     Spacer()
                     if !m.committing {
                         Button("Stop") {
@@ -764,13 +787,6 @@ struct Panel: View {
                         .buttonStyle(.plain)
                         .foregroundStyle(muted)
                 }
-            }
-            if (details || m.screen == .scan) && !row.str("file").isEmpty {
-                Text(row.str("file")).lineLimit(1).truncationMode(.middle).fontWeight(.medium)
-            }
-            if details && !row.str("path").isEmpty {
-                Text(m.prefs.libraryName + "/" + row.str("path")).font(
-                    .system(size: 12, design: .monospaced))
             }
             if m.committing {
                 Text("All files verified. Keep the device connected until originals are cleared.").note()
@@ -804,9 +820,13 @@ struct Panel: View {
                 : m.ejected ? "Safe to disconnect" : m.moving ? "Move complete" : "Copy complete"
         return VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 12) {
-                Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill").font(
-                    .system(size: 31)
-                ).foregroundStyle(ok ? green : .orange)
+                if ok && m.ejecting {
+                    ProgressView().controlSize(.regular).frame(width: 31, height: 31)
+                } else {
+                    Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill").font(
+                        .system(size: 31)
+                    ).foregroundStyle(ok ? green : .orange)
+                }
                 VStack(alignment: .leading, spacing: 3) {
                     Text(ok ? title : "Transfer stopped").font(.system(size: 19, weight: .semibold))
                     Text(m.title).note()
@@ -816,7 +836,9 @@ struct Panel: View {
             }
             if ok {
                 let mediaNoun = m.slotCount(m.volume) > 1 ? "Camera" : "Card"
-                if m.ejected {
+                if m.ejecting {
+                    Text("Keep the \(mediaNoun.lowercased()) connected until ejection finishes.").note()
+                } else if m.ejected {
                     Text(
                         m.ready
                             ? "\(mediaNoun) ejected. Safe to disconnect."
@@ -840,8 +862,9 @@ struct Panel: View {
                                 + formatDuration(r.num("elapsed"))
                             : "")
                 ).note()
-                if !m.moving && m.wholeCard {
-                    Text("All files verified — safe to format in camera once backed up.").note()
+                if !r.str("lightroomError").isEmpty {
+                    Text(r.str("lightroomError")).foregroundStyle(.orange).font(.system(size: 12))
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if m.linked {
                     let checked = Int(m.backup.num("verified"))
@@ -890,7 +913,7 @@ struct Panel: View {
                                 .controlSize(.small)
                         }
                     }
-                    DisclosureGroup("Show folders") {
+                    DisclosureGroup("Show Folders") {
                         ForEach(folders, id: \.self) { folder in
                             Text(folder + "/").note().textSelection(.enabled)
                         }
@@ -900,14 +923,17 @@ struct Panel: View {
                     Button("Prepare for Laptop…") { m.open(.laptop) }.buttonStyle(ButtonLook())
                 }
                 if m.canEject {
-                    Button(m.slotCount(m.volume) > 1 ? "Eject Camera" : "Eject Card") { m.eject() }
-                        .buttonStyle(ButtonLook())
+                    let ejectTitle = !m.ejectError.isEmpty
+                        ? "Retry Eject"
+                        : (m.slotCount(m.volume) > 1 ? "Eject Camera" : "Eject Card")
+                    Button(ejectTitle) { m.eject() }
+                        .buttonStyle(ButtonLook(primary: !m.ejectError.isEmpty))
                 }
                 if !m.ejecting && !m.ejected && m.reviews[m.key(for: m.volume)] != nil && !m.groups.isEmpty {
                     let other = m.otherMedia
                     let label =
                         other == .photos
-                        ? "Review photos" : other == .videos ? "Review videos" : "Review files"
+                        ? "Review Photos" : other == .videos ? "Review Videos" : "Review Files"
                     Button {
                         m.review(m.volume, choice: other)
                     } label: {
@@ -917,23 +943,26 @@ struct Panel: View {
                             if other == .photos { Text(quantity(m.pics.count, "photo")).note() }
                             if other == .videos { Text(quantity(m.movies.count, "video")).note() }
                             Image(systemName: "chevron.right")
-                        }.foregroundStyle(blue).contentShape(Rectangle())
+                        }.foregroundStyle(linkBlue).contentShape(Rectangle())
                     }.buttonStyle(.plain).insetBox()
                 }
             } else {
                 Text(m.detail).note().textSelection(.enabled)
             }
             HStack {
-                if !m.receipt.isEmpty { Button("Receipt") { revealReceipts() }.buttonStyle(ButtonLook()) }
-                if !ok && m.devices[m.key(for: m.volume)] != nil {
-                    Button("Rescan") { m.scan(m.volume) }.buttonStyle(ButtonLook())
+                let hasReceipt = !m.receipt.isEmpty && FileManager.default.fileExists(atPath: m.receipt)
+                if hasReceipt { Button("Receipt") { revealReceipts() }.buttonStyle(ButtonLook()) }
+                let canRescan = !ok && m.devices[m.key(for: m.volume)] != nil
+                if canRescan {
+                    Button("Rescan") { m.scan(m.volume) }.buttonStyle(ButtonLook(primary: true))
                 }
                 if ok && m.awaiting && LibraryLink.appURL != nil {
                     Button("Open Lightroom") { LibraryLink.open() }.buttonStyle(ButtonLook(primary: m.ready))
                         .frame(width: 153)
                 }
+                let donePrimary = ok ? (!m.ready && m.ejectError.isEmpty) : !canRescan
                 Button(m.pending.isEmpty ? "Done" : "Next") { m.reset() }.buttonStyle(
-                    ButtonLook(primary: !m.ready))
+                    ButtonLook(primary: donePrimary))
             }.disabled(m.ejecting)
         }
     }
