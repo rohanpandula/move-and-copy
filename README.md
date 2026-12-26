@@ -13,8 +13,9 @@ macOS 14+ · Apple silicon and Intel · Signed and notarized · Python and ExifT
 ## What it does
 
 - **Skips duplicates, even after Wi-Fi uploads.** Photos match by content anywhere in `sorted/`, even if renamed. Videos match by content and filename, and missing camera sidecars (like Sony XML or thumbnails) can be added without re-uploading the clip.
+- **Groups multi-slot cameras and shows camera names.** Dual-slot USB cameras appear as one combined device labeled by camera model (such as Sony α7R VI or Nikon Zf) instead of raw volume names like `Untitled`, and ejecting unmounts all slots together.
 - **Routes videos and photos separately.** Videos go straight into dated folders. Photos go into an inbox for a server-side sorter.
-- **Protects originals.** Copy is the default. Move deletes selected originals only after the whole batch passes SHA-256 verification on both the server and the card.
+- **Protects originals.** Move is the default action (switchable to Copy under **Settings → Transfers**, or locked with **Copy only**). Move deletes selected originals only after the whole batch passes SHA-256 verification on the server.
 - **Runs in the menu bar.** Live percentage progress, pause/error states, and a right-click quick menu keep transfers out of your way.
 
 | Media | Server path | Notes |
@@ -80,13 +81,13 @@ Allow **Local Network** and **Removable Volumes** when macOS asks.
 
 ## Using Move & Copy
 
-1. **Connect a card, camera, or external drive.** Put cameras in USB mass storage mode. Move & Copy scans automatically by default and waits for you to confirm. Idle drives show used/total space and an inline eject button for eligible camera cards.
-2. **Review the selection.** Pick **Photos**, **Videos**, or **Both**. The panel shows server free space (and warns if space drops under 10 GB of headroom or if capture dates are in the future). Open **Review → Show files** to filter by **All**, **New**, or **On server**, check file sizes, or reveal source files in Finder. When everything already appears to match, the app suggests running **Copy** (labeled **Verify**) to confirm.
-3. **Start the transfer.** Click **Copy** to keep originals. If every item already matches, the button reads **Verify**. To delete originals after verification, open the arrow beside the button and choose **Move**.
-4. **Follow progress.** The menu bar icon shows live percentage, pause, and error states. Inside the panel, a pipeline bar tracks **Copy → Sort → Verify → Cleanup** alongside file counts, sorter progress, remaining time, and a speed graph annotated with peak speed and whether the run is card-limited or network-limited.
-5. **Disconnect safely.** When complete, the panel reports total bytes copied, elapsed time, and an **Open Folder** shortcut when the server share is mounted locally. Single-volume removable camera cards with a `DCIM` folder eject automatically after a full import with no skipped files; partial imports stay mounted.
+1. **Connect a card, camera, or external drive.** Put cameras in USB mass storage mode. Multi-slot USB cameras are grouped under the camera name. Move & Copy scans automatically by default and waits for you to confirm. Idle drives show used/total space and an inline eject button for eligible camera cards, and cleared or empty cards stay ready as **Scan** instead of caching an empty review.
+2. **Review the selection.** **Both** (Photos + Videos) is selected by default; switch to **Photos** or **Videos** anytime. The panel shows server free space (and warns if space drops under 10 GB of headroom or if capture dates are in the future). Open **Review → Show files** to filter by **All**, **New**, or **On server**, check file sizes, or reveal source files in Finder. When everything already appears to match, the primary button reads **Verify & Clear** (Move) or **Verify** (Copy).
+3. **Start the transfer.** Click **Move** (the default primary button) to verify on the server and clear selected originals, or open the arrow beside it to choose **Copy · Keep originals**. You can switch the default back to Copy or lock Copy-only mode under **Settings → Transfers**.
+4. **Follow progress.** The menu bar icon shows live percentage, pause, and error states. Inside the panel, a stepper tracks **Copy → Sort → Verify → Clear** alongside consistent GB and `File X of Y` progress, remaining copy time, and a p90-scaled speed graph with **Avg** and **Peak** above it. Use **Stop** and **Hide** directly in the footer, or **Show Details** for throughput bottleneck (`Card-limited` or `Network-limited`), backup, and Lightroom status.
+5. **Disconnect safely.** When complete, the panel reports total bytes copied, elapsed time, and an **Open Folder** shortcut when the server share is mounted locally. Single-card and multi-slot USB camera cards (including companion volumes like `PMHOME`) eject automatically after a full import with no skipped files; partial imports stay mounted.
 
-To grab videos first, choose **Videos → Copy**, then **Review photos**. The remaining photos stay ready without rescanning while the card remains mounted.
+To grab videos first, choose **Videos → Move** (or **Copy**), then **Review photos**. The remaining photos stay ready without rescanning while the card remains mounted.
 
 > [!WARNING]
 > **Move deletes every selected original, including files that were already on the server.** Verification must pass for the entire batch first, but Move & Copy does not create or wait for a separate backup. Use **Copy** to keep originals until your backup finishes, or disable Move under **Settings → Transfers → Copy only**.
@@ -95,7 +96,7 @@ To grab videos first, choose **Videos → Copy**, then **Review photos**. The re
 
 | Shortcut | Action |
 | --- | --- |
-| `Return` | Start Copy or Verify on the review screen |
+| `Return` | Start the default action (Move or Copy) on the review screen |
 | `Space` | Pause or resume after the current file |
 | `⌘R` | Rescan the connected card |
 | `Esc` | Hide the panel |
@@ -110,10 +111,10 @@ Scans and transfers are designed to keep your Mac and server busy without cuttin
 
 - Hardware-accelerated SHA-256 runs directly through Apple CommonCrypto inside `MediaWorker` (5.7x faster single-thread hashing than Python's software `_sha2` fallback), keeping 10GbE and CFexpress transfers I/O-bound instead of CPU-bound.
 - Scans read TIFF, ARW, NEF, DNG, CR2, JPEG, and RAF headers directly in Python across 4 threads and fall back to a parallel pool of persistent ExifTool workers (`-fast`, safe for CR3/HEIC/HEIF/HIF) for everything else. Server discovery runs over a single SSH session with `os.scandir` indexing.
-- Same-size collisions go through a 192 KB partial-hash pre-filter (start, middle, and end) simultaneously on your Mac (4 threads) and server (8 threads), using O(N) indexed lookups instead of per-file sorting. Remaining candidates are verified with full SHA-256 and cached on the server in a per-library WAL-mode SQLite cache (private `0700` dir, 30-day TTL, lock-safe recovery, 64-hex validation). Re-inserting a previously verified card uses local receipts as a fast preview hint; both Copy and Move still run a fresh full card read before writing a verified receipt or deleting originals.
+- Same-size collisions go through a 192 KB partial-hash pre-filter (start, middle, and end) simultaneously on your Mac (4 threads) and server (8 threads), using O(N) indexed lookups instead of per-file sorting. Remaining candidates are verified with full SHA-256 and cached on the server in a per-library WAL-mode SQLite cache (private `0700` dir, 30-day TTL, lock-safe recovery, 64-hex validation). Tiered cold-index deduplication (`cold-index.json`) also lets archived files match without scanning cold storage.
 - Uploads stream in double-buffered 4 MB chunks with `F_NOCACHE` on large files over SSH (`Compression=no`, hardware AES-GCM preferred). Byte-aware scheduling assigns largest files first across 2 to 4 parallel SSH channels on fast links. The server hashes bytes on arrival, `fsync`s the temp file, and publishes atomically without overwriting existing files.
 - Photo sorting uses exponential backoff polling (0.25 s up to 3 s) on changed folders in `sorted/`, snapshots pre-existing `quarantine/` entries before uploading to avoid false alarms, and verifies newly sorted files once with authoritative `sync=True` disk reads and `fsync` on Linux.
-- Before Move removes any original, Move & Copy verifies the full batch on the server (with `fsync` on Linux) while simultaneously re-reading originals from the card with `F_NOCACHE` and a 3-buffer read-ahead queue. An optional toggle under **Settings → Transfers** lets you skip only the second post-upload re-read on Move while keeping full upload and server SHA-256 verification. Each removal claims the file inside an exFAT-safe staging folder and rechecks the server copy before unlinking.
+- Before Move removes any original, Move & Copy verifies the full batch on the server (with `fsync` on Linux) while simultaneously re-reading originals from the card with `F_NOCACHE` and a 3-buffer read-ahead queue. To avoid redundant full card re-reads on repeat visits, Move can reuse local receipts and optional portable per-card manifests (`.move-copy-manifest.json`, written on Copy and pruned or deleted on Move) after checking them against live server hashes and live 192 KB quick hashes. An optional **Fast Move for already-uploaded videos (FTP)** toggle verifies camera-FTP'd clips with live 192 KB quick hashes against the server copy, and another toggle lets you skip the second post-upload re-read on Move while keeping full upload and server SHA-256 verification. Each removal claims the file inside an exFAT-safe staging folder and rechecks the server copy before unlinking.
 
 Every transfer writes a JSON Lines receipt to `~/Library/Application Support/Move & Copy/Receipts/` containing filenames, paths, hashes, copied bytes, and elapsed time. Review receipts before sharing them.
 
@@ -142,7 +143,7 @@ Click the gear icon or press `⌘,`. **Save** applies changes across all pages; 
 | Server | SSH host, optional port, library path, and connection test. |
 | Folders | Photo inbox, sorted library, and video folder names with live path previews. |
 | Drives | Ignore connected drives by name or add a volume/partition UUID. Exclusions survive renames. Internal disks, disk images, and network shares are always skipped. |
-| Transfers | **Copy only**, Move confirmation prompt, optional second-pass re-read on Move, sorter wait (1 to 120 minutes), MB/s or MiB/s, speed graph, ETA, and receipts folder. |
+| Transfers | **Copy only**, **Default action is Move**, Move confirmation prompt, optional second-pass re-read on Move, **Fast Move for already-uploaded videos (FTP)**, **Write portable import manifest on cards**, sorter wait (1 to 120 minutes), MB/s or MiB/s, speed graph, ETA, and receipts folder. |
 
 <details>
 <summary>Transfer settings screenshot</summary>
