@@ -613,6 +613,14 @@ def server_name():
     return f"{name}:{PORT}" if PORT else name
 
 
+def server_display():
+    name = HOST.rsplit("@", 1)[-1]
+    if not name:
+        return "your server"
+    display = name.capitalize() if (name.islower() and name.isalpha()) else name
+    return f"{display}:{PORT}" if PORT else display
+
+
 def servercmd():
     require(re.fullmatch(r"(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*@)?[a-zA-Z0-9][a-zA-Z0-9_.-]*", HOST),
             "Set an SSH alias or user@host in Settings.")
@@ -1467,7 +1475,7 @@ def _load_card_manifests(slots):
             if (
                 not isinstance(data, dict)
                 or data.get("version") != 1
-                or data.get("server") != srv_name
+                or str(data.get("server") or "").lower() != srv_name.lower()
                 or data.get("library") != REMOTE
                 or data.get("sorted") != SORTED
                 or data.get("vol") != slot_uuid
@@ -1524,7 +1532,7 @@ def _write_card_manifests(v, files):
                 if (
                     isinstance(prev, dict)
                     and prev.get("version") == 1
-                    and prev.get("server") == srv_name
+                    and str(prev.get("server") or "").lower() == srv_name.lower()
                     and prev.get("library") == REMOTE
                     and prev.get("sorted") == SORTED
                     and prev.get("vol") == slot_uuid
@@ -1647,7 +1655,7 @@ def _load_receipt_index(vol_uuids, slots=None):
                             if (
                                 not tail.get("complete")
                                 or header.get("library") != REMOTE
-                                or header.get("server") != srv_name
+                                or str(header.get("server") or "").lower() != srv_name.lower()
                                 or header.get("sorted") != SORTED
                             ):
                                 continue
@@ -1996,7 +2004,7 @@ def plan_videos(doc, server, ix=None, quick_only=False):
         doc["vol"],
         video_items,
         "video",
-        f"Checking videos on {server_name()}",
+        f"Checking videos on {server_display()}",
         quick_only=quick_only,
     )
     dir_cache = {}
@@ -2005,7 +2013,7 @@ def plan_videos(doc, server, ix=None, quick_only=False):
         f = g["files"][0]
         emit(
             event="progress",
-            phase=f"Checking videos on {server_name()}",
+            phase=f"Checking videos on {server_display()}",
             file=display(f),
             fraction=i / len(videos),
         )
@@ -2083,7 +2091,7 @@ def check_photos(doc, server=None, index=None):
         def _run(srv, ix):
             items = [(g["files"][0], g["day"]) for g in photo_groups]
             matches = match_batch(
-                srv, ix, doc["vol"], items, "photo", f"Checking photos on {server_name()}", quick_only=True
+                srv, ix, doc["vol"], items, "photo", f"Checking photos on {server_display()}", quick_only=True
             )
             for g in photo_groups:
                 f = g["files"][0]
@@ -2163,13 +2171,17 @@ def wait_for_resume(meter, abort_event=None, active_workers=None):
         if meter.pause_waiters >= needed and not meter.paused_active:
             meter.paused_active = True
             meter.pause_start = time.monotonic()
-            emit(
+            pause_payload = dict(
                 event="progress",
                 phase="Paused",
                 fraction=meter.done / max(1, meter.total),
                 bytes=meter.done,
                 total=meter.total,
             )
+            if meter.file_count > 0:
+                pause_payload["fileIndex"] = meter.file_index
+                pause_payload["fileCount"] = meter.file_count
+            emit(**pause_payload)
     try:
         while paused and not (abort_event and abort_event.is_set()):
             time.sleep(0.15)
@@ -2439,7 +2451,7 @@ def sorted_photos(files, s, timeout=480, initial_quarantine=None):
     while remain:
         emit(
             event="progress",
-            phase=f"Waiting for photo sorting on {server_name()}",
+            phase=f"Waiting for photo sorting on {server_display()}",
             file=display(remain[0]),
             fraction=1 - len(remain) / total,
             sorted=total - len(remain),
@@ -2802,13 +2814,17 @@ def transfer(doc, mode, move, s, receipt, authorize, timeout=480):
                             ):
                                 meter.paused_active = True
                                 meter.pause_start = time.monotonic()
-                                emit(
+                                pause_payload = dict(
                                     event="progress",
                                     phase="Paused",
                                     fraction=meter.done / max(1, meter.total),
                                     bytes=meter.done,
                                     total=meter.total,
                                 )
+                                if meter.file_count > 0:
+                                    pause_payload["fileIndex"] = meter.file_index
+                                    pause_payload["fileCount"] = meter.file_count
+                                emit(**pause_payload)
 
                 threads = [
                     threading.Thread(target=upload_worker, args=(srv,), daemon=True)
@@ -2836,6 +2852,9 @@ def transfer(doc, mode, move, s, receipt, authorize, timeout=480):
                     record(log, sync=(idx % 16 == 0 or idx == len(copies)), uploaded=f["dest"], sha256=f["hash"])
                     wait_for_resume(meter)
 
+        # Pause only applies during Copying; clear any late SIGUSR1 before sorting/verifying.
+        global paused
+        paused = False
         sorted_photos(files, s, timeout, initial_quarantine=initial_quarantine)
 
         # Run Mac SD-card original recheck simultaneously with Tower NVMe verification on Move.
@@ -2881,7 +2900,7 @@ def transfer(doc, mode, move, s, receipt, authorize, timeout=480):
                 first = batch[0]
                 emit(
                     event="progress",
-                    phase=f"Verifying on {server_name()}",
+                    phase=f"Verifying on {server_display()}",
                     verified=verified_so_far,
                     count=len(files),
                     file=display(first),
@@ -2961,7 +2980,6 @@ def transfer(doc, mode, move, s, receipt, authorize, timeout=480):
         require(s.call("check", checked), "Library changed")
         removed = 0
         if move:
-            wait_for_resume(meter)
             checkpoint(v)
             for f in files:
                 removable(v, f)
@@ -3018,6 +3036,7 @@ def transfer(doc, mode, move, s, receipt, authorize, timeout=480):
                         file=n,
                         fraction=removed / len(files),
                         removed=removed,
+                        count=len(files),
                     )
             finally:
                 for pfd, sname, sfd in stages.values():
@@ -3029,13 +3048,26 @@ def transfer(doc, mode, move, s, receipt, authorize, timeout=480):
     elif removed > 0:
         _prune_card_manifests(v, files)
     if prepare == "1":
+        photo_items = [g["files"][0] for g in groups if g["kind"] == "photo"]
+        need_hash = [f for f in photo_items if not f.get("hash") and f.get("dest")]
+        if need_hash:
+            try:
+                hmap_prep = {}
+                for batch in _byte_batches(need_hash, lambda item: item["sig"][2]):
+                    hmap_prep.update(s.call("hash_many", [item["dest"] for item in batch], False))
+                for f in need_hash:
+                    entry = hmap_prep.get(f["dest"])
+                    if entry and _HEX64_RE.match(entry[0]):
+                        f["hash"] = entry[0]
+            except Exception:
+                pass
         requests = {}
-        for g in groups:
-            if g["kind"] == "photo":
-                f = g["files"][0]
-                relative = f["dest"].split("/", 1)[1]
-                token = hashlib.sha256((relative + f["hash"]).encode()).hexdigest()
-                requests[relative] = token
+        for f in photo_items:
+            if not f.get("hash") or "/" not in f.get("dest", ""):
+                continue
+            relative = f["dest"].split("/", 1)[1]
+            token = hashlib.sha256((relative + f["hash"]).encode()).hexdigest()
+            requests[relative] = token
         if requests:
             try:
                 directory = Path.home() / "Library/Application Support/Move & Copy/Lightroom/requests"

@@ -101,7 +101,7 @@ final class Agent: ObservableObject {
         fmt.dateFormat = "yyyy-MM-dd"
         guard let tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: Date()) else { return false }
         let cutoff = fmt.string(from: tomorrow)
-        return groups.contains { $0.str("day") > cutoff }
+        return chosen.contains { $0.str("day") > cutoff }
     }
     var onSettings: () -> Void = {}
     var settingsPage: SettingsPage?
@@ -216,6 +216,8 @@ final class Agent: ObservableObject {
     @Published var progress = [Double]()
     @Published var result: J = [:]
     @Published var pauseRequested = false { didSet { onMenuUpdate() } }
+    @Published var confirmMovePrompt = false
+    @Published var idleNotice = ""
     func togglePause() {
         guard let p = process, p.isRunning, screen == .transfer,
             ["Copying", "Paused"].contains(status.str("phase"))
@@ -288,9 +290,14 @@ final class Agent: ObservableObject {
                     let gen = AVAssetImageGenerator(asset: AVURLAsset(url: url))
                     gen.appliesPreferredTrackTransform = true
                     gen.maximumSize = CGSize(width: 220, height: 220)
-                    if let image = try? gen.copyCGImage(at: .zero, actualTime: nil) {
-                        thumb = NSImage(cgImage: image, size: .zero)
+                    let sem = DispatchSemaphore(value: 0)
+                    gen.generateCGImageAsynchronously(for: .zero) { image, _, _ in
+                        if let image {
+                            thumb = NSImage(cgImage: image, size: .zero)
+                        }
+                        sem.signal()
                     }
+                    _ = sem.wait(timeout: .now() + 5)
                 } else if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
                     let image = CGImageSourceCreateThumbnailAtIndex(
                         source, 0,
@@ -320,19 +327,33 @@ final class Agent: ObservableObject {
     func ejectDevice(_ v: J) {
         guard !busy && !committing && v.flag("card") else { return }
         guard devices[key(for: v)] != nil else { return }
-        DispatchQueue.global(qos: .utility).async { [prefs] in
+        let label = deviceTitle(v)
+        idleNotice = ""
+        DispatchQueue.global(qos: .utility).async { [weak self, prefs] in
             let p = Self.worker(["eject"], prefs: prefs)
             let writer = Pipe()
             let out = Pipe()
             p.standardInput = writer
             p.standardOutput = out
+            var ok = false
             if let data = try? JSONSerialization.data(withJSONObject: v) + Data([10]),
                 (try? p.run()) != nil
             {
                 try? writer.fileHandleForWriting.write(contentsOf: data)
                 try? writer.fileHandleForWriting.close()
-                _ = out.fileHandleForReading.readDataToEndOfFile()
+                let raw = out.fileHandleForReading.readDataToEndOfFile()
                 p.waitUntilExit()
+                if p.terminationStatus == 0,
+                    let text = String(data: raw, encoding: .utf8),
+                    text.contains("\"ejected\"")
+                {
+                    ok = true
+                }
+            }
+            if !ok {
+                DispatchQueue.main.async {
+                    self?.idleNotice = "Couldn’t eject \(label). Eject in Finder before disconnecting."
+                }
             }
         }
     }
@@ -655,12 +676,17 @@ final class Agent: ObservableObject {
             lastSelection[k] = nil
         }
         rebuildDevices()
+        idleNotice = ""
         if volumeContainsMount(volume, path: path) { sourceDisconnected = true }
-        if volumeContainsMount(volume, path: path) && screen != .done {
-            if !committing { cancel() }
-            if !committing {
-                detail = "Device disconnected. No originals were removed."
-                screen = .error
+        if volumeContainsMount(volume, path: path) {
+            if screen == .choose {
+                reset()
+            } else if screen == .scan || screen == .transfer {
+                if !committing { cancel() }
+                if !committing {
+                    detail = "Device disconnected. No originals were removed."
+                    screen = .error
+                }
             }
         }
     }
@@ -689,6 +715,9 @@ final class Agent: ObservableObject {
         detail = ""
         receipt = ""
         status = [:]
+        pauseRequested = false
+        confirmMovePrompt = false
+        idleNotice = ""
         thumbnailGeneration = UUID()
         thumbnails = []
         if !pending.isEmpty {
@@ -709,6 +738,8 @@ final class Agent: ObservableObject {
         sourceDisconnected = false
         ejected = false
         receipt = ""
+        idleNotice = ""
+        confirmMovePrompt = false
         prepare = prefs.prepare
         selected = prefs.media
         screen = .scan
@@ -744,6 +775,8 @@ final class Agent: ObservableObject {
         receipt = ""
         detail = ""
         settings = false
+        idleNotice = ""
+        confirmMovePrompt = false
         screen = .choose
         refreshLinkState()
         NSLog("Reopened review with %d photos and %d videos", pics.count, movies.count)
@@ -798,6 +831,8 @@ final class Agent: ObservableObject {
         let partial = committing
         release()
         committing = false
+        pauseRequested = false
+        confirmMovePrompt = false
         detail =
             msg
             + (partial
@@ -869,6 +904,8 @@ final class Agent: ObservableObject {
             }
             release()
             committing = false
+            pauseRequested = false
+            confirmMovePrompt = false
             screen = .done
             refreshLinkState()
             followUp()

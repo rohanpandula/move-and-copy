@@ -152,11 +152,20 @@ struct ReceiptSummary: Identifiable {
         return model.isEmpty ? header.str("device") : prettyCamera(model)
     }
     var date: String {
-        String(id.lastPathComponent.prefix(17)).replacingOccurrences(of: "_", with: " ")
+        let raw = String(id.lastPathComponent.prefix(17))
+        let parts = raw.split(separator: "_")
+        if parts.count == 2, parts[0].count == 10, parts[1].count == 6 {
+            let t = parts[1]
+            let hh = t.prefix(2)
+            let mm = t.dropFirst(2).prefix(2)
+            return "\(parts[0]) \(hh):\(mm)"
+        }
+        return raw.replacingOccurrences(of: "_", with: " ")
     }
     var summaryLine: String {
         guard complete else { return date + " · Incomplete" }
-        var parts = [date, "\(Int(header.num("count"))) files"]
+        let n = Int(header.num("count"))
+        var parts = [date, n == 1 ? "1 file" : "\(n) files"]
         if bytes > 0 { parts.append(amount(bytes)) }
         if elapsed > 0 { parts.append(formatDuration(elapsed)) }
         if bytes == 0 && elapsed == 0 { parts[1] += " verified" }
@@ -194,7 +203,8 @@ struct LibraryPane: View {
             if !history && connected && !tracked,
                 let job = items.first(where: {
                     $0.complete && $0.header.str("library") == prefs.library
-                        && $0.header.str("server") == prefs.serverName && $0.header.str("prepare") == "1"
+                        && $0.header.str("server").lowercased() == prefs.serverName.lowercased()
+                        && $0.header.str("prepare") == "1"
                 })
             {
                 progress = LibraryLink.call("status", job.id.lastPathComponent)
@@ -367,7 +377,7 @@ struct LibraryPane: View {
                         value: report.str("lastBackup").isEmpty ? "Unavailable" : report.str("lastBackup"))
                     if let item = recent.first(where: {
                         $0.complete && $0.header.str("library") == prefs.library
-                            && $0.header.str("server") == prefs.serverName
+                            && $0.header.str("server").lowercased() == prefs.serverName.lowercased()
                     }) {
                         HStack {
                             Text(item.title + " · " + item.date)

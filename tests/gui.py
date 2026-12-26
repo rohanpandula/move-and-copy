@@ -194,6 +194,24 @@ swift = (
                 step=12
             case 12:
                 snap("transfer_move")
+                // Regression assertions for hasFutureDate(chosen), unmount on choose/error, ReceiptSummary formatting.
+                model.doc = ["groups": [
+                    ["kind": "photo", "day": "2026-12-25", "category": "raw", "files": [["rel": "A.ARW", "sig": [1,1,1000]]]],
+                    ["kind": "video", "day": "2099-01-01", "category": "video", "files": [["rel": "B.MP4", "sig": [1,2,2000]]]],
+                ]]
+                model.selected = .photos
+                precondition(!model.hasFutureDate, "hasFutureDate must ignore unselected video")
+                model.selected = .videos
+                precondition(model.hasFutureDate, "hasFutureDate must flag selected future video")
+                model.volume = ["path": "/tmp/fake-unmount", "name": "Fake", "writable": true]
+                model.screen = .choose
+                model.unmount("/tmp/fake-unmount")
+                precondition(model.screen == .idle, "unmount on choose must return cleanly to idle")
+                model.volume = ["path": "/tmp/fake-err", "name": "Fake", "writable": true]
+                model.detail = "Original error"
+                model.screen = .error
+                model.unmount("/tmp/fake-err")
+                precondition(model.screen == .error && model.detail == "Original error", "unmount on error must preserve original detail")
                 print("Copy, reopen, move videos, review photos, move photos and unmount passed")
                 exit(0)
             default: break

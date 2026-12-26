@@ -201,6 +201,7 @@ final class LaptopPackages: ObservableObject {
 
 struct LaptopPane: View {
     @Binding var automatic: Bool
+    var readOnly = false
     @ObservedObject var jobs = LaptopPackages.shared
 
     var body: some View {
@@ -217,6 +218,7 @@ struct LaptopPane: View {
             if let file = jobs.source {
                 VStack(alignment: .leading, spacing: 5) {
                     Label(file.lastPathComponent, systemImage: "photo.stack").fontWeight(.medium)
+                        .lineLimit(1).truncationMode(.middle)
                     if !jobs.info.str("token").isEmpty {
                         Text(
                             "\(Int(jobs.info.num("photos"))) photos · \(amount(jobs.info.num("size"))) · \(Int(jobs.info.num("smart"))) Smart Previews"
@@ -237,13 +239,18 @@ struct LaptopPane: View {
             }
             if !jobs.problem.isEmpty {
                 Label(jobs.problem, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
                 if let url = jobs.source {
                     Button("Check Again") { jobs.inspect(url) }.disabled(jobs.busy)
                 }
             }
             if let file = jobs.finished {
                 HStack {
-                    Label("Verified · " + file.lastPathComponent, systemImage: "checkmark.circle.fill")
+                    Label {
+                        Text("Verified · " + file.lastPathComponent).lineLimit(1).truncationMode(.middle)
+                    } icon: {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                    }
                     Spacer()
                     Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([file]) }
                 }
@@ -257,7 +264,7 @@ struct LaptopPane: View {
             )
         }
         Section {
-            Toggle("Automatically package Lightroom exports", isOn: $automatic)
+            Toggle("Automatically package Lightroom exports", isOn: $automatic).disabled(readOnly)
             if automatic {
                 Button("Show Exports Folder") { jobs.reveal(jobs.exports) }
                 if !jobs.watchStatus.isEmpty { Text(jobs.watchStatus).note() }

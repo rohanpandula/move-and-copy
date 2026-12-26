@@ -131,7 +131,7 @@ struct SettingsView: View {
                         switch page {
                         case .history, .health:
                             LibraryPane(prefs: Preferences.load(), history: page == .history)
-                        case .laptop: LaptopPane(automatic: $draft.watchExports)
+                        case .laptop: LaptopPane(automatic: $draft.watchExports, readOnly: readOnly)
                         case .general: general.disabled(readOnly)
                         case .server: server.disabled(readOnly)
                         case .folders: folders.disabled(readOnly)
@@ -158,8 +158,10 @@ struct SettingsView: View {
                 }
             }.padding(.horizontal, 18).padding(.vertical, 13)
         }
-        .frame(minWidth: 708, idealWidth: 740, minHeight: 495, idealHeight: 615)
+        .frame(minWidth: 708, idealWidth: 740, minHeight: 495, idealHeight: 650)
+        .background(Color(nsColor: .windowBackgroundColor))
         .onChange(of: draft) { error = "" }
+        .onChange(of: newID) { error = "" }
         .onChange(of: draft.route) { testResult = "" }
         .onChange(of: page, initial: true) { if page == .drives { refresh() } }
     }
@@ -174,7 +176,7 @@ struct SettingsView: View {
             error = "Reinstall Move & Copy to restore the media helper."
             return
         }
-        guard newID.isEmpty else {
+        guard newID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             error = "Choose Add in Drives or clear the unsaved UUID."
             return
         }
@@ -222,7 +224,7 @@ struct SettingsView: View {
         Section("After a successful transfer") {
             Toggle("Eject camera cards after a full import", isOn: $draft.ejectCamera)
             Text(
-                "Only for single-volume camera media with no skipped files. Partial imports stay mounted."
+                "Only for camera cards with no skipped files. Partial imports and external drives stay mounted."
             ).font(.caption).foregroundStyle(.secondary)
             Toggle("Play a sound", isOn: $draft.sound)
             Toggle("Show receipt in Finder", isOn: $draft.showReceipt)
@@ -258,6 +260,7 @@ struct SettingsView: View {
                         systemImage: passed ? "checkmark.circle.fill" : "exclamationmark.circle.fill"
                     )
                     .foregroundStyle(passed ? Color.green : Color.orange).font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
             }
             Text("Checks the current host and folders without saving changes or writing files.").font(
@@ -280,6 +283,7 @@ struct SettingsView: View {
             error = message
             return
         }
+        error = ""
         testing = true
         testResult = ""
         DispatchQueue.global(qos: .utility).async {
@@ -435,7 +439,7 @@ struct SettingsView: View {
                     }
                     draft.excluded.insert(id.uuidString)
                     newID = ""
-                }.disabled(newID.isEmpty)
+                }.disabled(newID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
     }

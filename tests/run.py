@@ -1319,6 +1319,86 @@ class Tests(unittest.TestCase):
         self.assertEqual(len(clip_rows), 1)
         self.assertEqual(clip_rows[0]["source"], "quick-video")
 
+    def test_lightroom_handoff_existing_photo_copy_quick_skip(self):
+        # Regression: Copy (move=False) with MC_PREPARE=1 on an already-existing photo
+        # (quick_skip, no local receipt) must not crash with KeyError('hash').
+        self.preexisting()
+        empty_home = self.base / "lr_existing_home"
+        empty_home.mkdir()
+        e._RECEIPT_CACHE.clear()
+        with patch.object(e.Path, "home", return_value=empty_home), patch.dict(os.environ, MC_PREPARE="1"):
+            doc = e.scan(self.v)
+            photo = next(g for g in doc["groups"] if g["kind"] == "photo")["files"][0]
+            self.assertTrue(photo["exists"])
+            self.assertNotIn("hash", photo)
+            res = self.runjob(doc, "photo", move=False)
+            self.assertEqual(res["existing"], 1)
+            jobs = empty_home / "Library/Application Support/Move & Copy/Lightroom/requests"
+            job, = jobs.glob("*.json")
+            payload = json.loads(job.read_text())
+            self.assertIn("2026-12-06/jpg/renamed.jpg", payload)
+            self.assertEqual(len(payload["2026-12-06/jpg/renamed.jpg"]), 64)
+
+    def test_server_display_and_case_insensitive_manifest(self):
+        with patch.object(e, "HOST", "root@tower"), patch.object(e, "PORT", ""):
+            self.assertEqual(e.server_name(), "tower")
+            self.assertEqual(e.server_display(), "Tower")
+        with patch.object(e, "HOST", "root@tower"), patch.object(e, "PORT", "2222"):
+            self.assertEqual(e.server_display(), "Tower:2222")
+        with patch.object(e, "HOST", "demo-nas"), patch.object(e, "PORT", ""):
+            self.assertEqual(e.server_display(), "demo-nas")
+        # Manifest written with capitalized server still loads when HOST is lowercase.
+        q = e.quickread(self.v, e.inventory(self.v)["groups"][1]["files"][0])
+        sha = e.hashlib.sha256(self.photo.read_bytes()).hexdigest()
+        st = self.photo.stat()
+        (self.vol / e._CARD_MANIFEST_NAME).write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "server": "Tower",
+                    "library": e.REMOTE,
+                    "sorted": e.SORTED,
+                    "vol": self.v["uuid"],
+                    "entries": {
+                        "DCIM/photo.jpg": {
+                            "size": st.st_size,
+                            "mtime_ns": st.st_mtime_ns,
+                            "quick": q,
+                            "sha256": sha,
+                            "dest": "sorted/2026-12-06/jpg/photo.jpg",
+                        }
+                    },
+                }
+            ),
+            encoding="utf8",
+        )
+        with patch.object(e, "HOST", "root@tower"), patch.object(e, "PORT", ""):
+            idx = e._load_card_manifests([self.v])
+            self.assertEqual(idx.get((self.v["uuid"], "DCIM/photo.jpg", st.st_size, st.st_mtime_ns, q)), sha)
+
+    def test_pause_emits_file_counts_and_removing_emits_count(self):
+        meter = e.Meter(100, "Copying")
+        meter.done = 40
+        meter.file_index = 2
+        meter.file_count = 5
+        events = []
+        with patch.object(e, "paused", True), patch.object(e, "emit", lambda **row: events.append(row)):
+            with patch.object(e.time, "sleep", lambda _: e.set_pause(e.signal.SIGUSR2, None)):
+                e.wait_for_resume(meter)
+        self.assertEqual(events[0]["phase"], "Paused")
+        self.assertEqual(events[0]["fileIndex"], 2)
+        self.assertEqual(events[0]["fileCount"], 5)
+
+        # Removing verified originals must emit both removed and count, and late pause must not stall.
+        self.preexisting()
+        rem_events = []
+        with patch.object(e, "paused", True), patch.object(e, "emit", side_effect=lambda **row: rem_events.append(row)):
+            res = self.runjob(e.scan(self.v), "photo", move=True)
+        self.assertEqual(res["removed"], 1)
+        remove_rows = [r for r in rem_events if r.get("phase") == "Removing verified originals"]
+        self.assertEqual(len(remove_rows), 1)
+        self.assertEqual((remove_rows[0].get("removed"), remove_rows[0].get("count")), (1, 1))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -10,7 +10,6 @@ struct Panel: View {
         String(n) + " " + noun + (n == 1 ? "" : "s")
     }
     @State var held = false
-    @State var confirm = false
     @State var fileFilter = 0
     func icon(_ symbol: String, _ hint: String, _ f: @escaping () -> Void) -> some View {
         Button(action: f) {
@@ -40,8 +39,8 @@ struct Panel: View {
                     .middle)
 
                 Text(
-                    quantity(m.pics.count, "photo") + " · " + quantity(m.movies.count, "video") + " · "
-                        + amount(m.allBytes)
+                    quantity(m.pics.count, "photo") + " · " + quantity(m.movies.count, "video")
+                        + (m.allBytes > 0 ? " · " + amount(m.allBytes) : "")
                         + (m.slotCount(m.volume) > 1 ? " · \(m.slotCount(m.volume)) cards" : "")
                 ).note()
             }
@@ -109,6 +108,11 @@ struct Panel: View {
                     }
                 }
             }
+            if !m.idleNotice.isEmpty {
+                Label(m.idleNotice, systemImage: "exclamationmark.triangle")
+                    .font(.system(size: 12)).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             Divider()
             HStack {
                 Button("Recent Imports") { m.open(.history) }
@@ -119,7 +123,7 @@ struct Panel: View {
                     Button("Refresh drives") { m.discover() }
                     Button("Check server") { m.health() }
                     Button("Show receipts in Finder") { revealReceipts() }
-                }.menuStyle(.borderlessButton).fixedSize()
+                }.menuStyle(.borderlessButton).fixedSize().opacity(0.62)
 
                 Spacer()
                 Button("Quit Move & Copy") { NSApp.terminate(nil) }
@@ -185,19 +189,17 @@ struct Panel: View {
                 } else {
                     let existing = m.movies.filter { $0.files.first?.flag("exists") == true }.count
                     let extras = m.movies.reduce(0) { $0 + max(0, $1.files.count - 1) }
-                    heading(
-                        quantity(m.movies.count - existing, "new video") + " · " + String(existing)
-                            + " already on \(m.prefs.serverName)")
                     let missing = m.movies.filter { $0.files.first?.flag("exists") == true }.flatMap {
                         $0.files.dropFirst()
                     }.filter { !$0.flag("exists") }.count
                     Text(
-                        extras > 0
-                            ? quantity(extras, "camera file") + " included."
-                                + (missing > 0
-                                    ? " Adding " + String(missing) + " missing from existing clips." : "")
-                            : "Embedded metadata stays with each clip. No separate camera files matched."
-                    ).note().padding(.vertical, 5)
+                        quantity(m.movies.count - existing, "new video") + " · " + String(existing)
+                            + " already on \(m.prefs.serverName)"
+                            + (extras > 0
+                                ? " · " + quantity(extras, "camera file")
+                                    + (missing > 0 ? " (\(missing) missing)" : "")
+                                : "")
+                    ).note().padding(.bottom, 5)
                 }
             }
             Divider()
@@ -245,17 +247,17 @@ struct Panel: View {
                                             Image(systemName: "magnifyingglass").font(.system(size: 10))
                                                 .foregroundStyle(muted)
                                         }.buttonStyle(.plain).help("Reveal in Finder")
+                                            .accessibilityLabel("Reveal in Finder")
                                     }
                                 }
-                                Text(
-                                    "→ " + folder(g) + "/"
-                                )
-                                .note()
                                 if g.str("kind") == "photo", let f = g.files.first {
-                                    Text(
-                                        f.flag("exists")
-                                            ? "Matched · " + f.str("dest") : "Via " + m.prefs.inbox + "/"
-                                    ).note()
+                                    if f.flag("exists") {
+                                        Text("Matched · " + f.str("dest")).note()
+                                    } else {
+                                        Text("→ " + folder(g) + "/ · Via " + m.prefs.inbox + "/").note()
+                                    }
+                                } else {
+                                    Text("→ " + folder(g) + "/").note()
                                 }
                                 if g.str("kind") == "video" {
                                     ForEach(Array(g.files.enumerated()), id: \.offset) { i, f in
@@ -283,6 +285,7 @@ struct Panel: View {
         HStack(spacing: 4) {
             ForEach(0..<min(5, m.groups.count), id: \.self) { i in
                 let video = m.groups[i].str("kind") == "video"
+                let overflow = i == 4 && m.groups.count > 5
                 ZStack {
                     Color.primary.opacity(0.065)
                     if i < m.thumbnails.count, let pic = m.thumbnails[i] {
@@ -290,15 +293,15 @@ struct Panel: View {
                             Image(nsImage: pic).resizable().scaledToFill().frame(
                                 width: g.size.width, height: g.size.height)
                         }
-                    } else {
+                    } else if !overflow {
                         glyph(video ? "video.fill" : "photo.fill", muted)
                     }
-                    if i == 4 && m.groups.count > 5 {
+                    if overflow {
                         Color.black.opacity(0.48)
                         Text("+\(m.groups.count-5)").foregroundStyle(.white).bold()
                     }
                 }.overlay(alignment: .bottomTrailing) {
-                    if video && !(i == 4 && m.groups.count > 5) {
+                    if video && !overflow {
                         Image(systemName: "video.fill").font(.system(size: 10)).foregroundStyle(.white)
                             .padding(4).background(.black.opacity(0.48), in: Capsule()).padding(4)
                     }
@@ -336,7 +339,7 @@ struct Panel: View {
         HStack(spacing: 0) {
             Button {
                 if primaryMove {
-                    if m.prefs.confirmMove { confirm = true } else { m.begin(true) }
+                    if m.prefs.confirmMove { m.confirmMovePrompt = true } else { m.begin(true) }
                 } else {
                     m.begin(false)
                 }
@@ -352,7 +355,7 @@ struct Panel: View {
                             "Move · Remove all \(m.chosen.count) selected items after verification",
                             role: .destructive
                         ) {
-                            if m.prefs.confirmMove { confirm = true } else { m.begin(true) }
+                            if m.prefs.confirmMove { m.confirmMovePrompt = true } else { m.begin(true) }
                         }
                         Divider()
                         Button("Copy · Keep originals") { m.begin(false) }
@@ -363,7 +366,7 @@ struct Panel: View {
                             "Move · Remove all \(m.chosen.count) selected items after verification",
                             role: .destructive
                         ) {
-                            if m.prefs.confirmMove { confirm = true } else { m.begin(true) }
+                            if m.prefs.confirmMove { m.confirmMovePrompt = true } else { m.begin(true) }
                         }
                     }
                 } label: {
@@ -374,7 +377,7 @@ struct Panel: View {
                     .help("Copy or Move").accessibilityLabel("Copy or Move")
             }
         }.foregroundStyle(.white).background(blue, in: Capsule())
-            .alert("Move selected files?", isPresented: $confirm) {
+            .alert("Move selected files?", isPresented: $m.confirmMovePrompt) {
                 Button("Cancel", role: .cancel) {}
                 Button("Move", role: .destructive) { m.begin(true) }
             } message: {
@@ -463,7 +466,9 @@ struct Panel: View {
                         .frame(height: 72)
                 }
             }
-            if !m.pending.isEmpty { Text("\(m.pending.count) more connected volumes waiting.").note() }
+            if !m.pending.isEmpty {
+                Text(quantity(m.pending.count, "more connected volume") + " waiting.").note()
+            }
             if m.available {
                 if m.outOfServerSpace {
                     Label(
@@ -501,19 +506,25 @@ struct Panel: View {
                                 : " Move removes all selected originals after verification, including matches.")
                 ).note()
                 if m.wholeCard && m.canEject && m.prefs.ejectCamera {
-                    Text("This card will eject after verification.").note()
+                    Text(
+                        (m.slotCount(m.volume) > 1 ? "This camera" : "This card")
+                            + " will eject after verification."
+                    ).note()
                 }
             }
             HStack(spacing: 9) {
-                Button(m.groups.isEmpty ? "Done" : "Not Now") { m.reset() }.buttonStyle(ButtonLook()).frame(
-                    width: 112)
-                if m.available {
-                    importAction
-                } else if !m.chosen.isEmpty {
-                    Button("Retry checks") { m.retryChecks() }.buttonStyle(ButtonLook(primary: true))
-                } else if let mode = m.otherMedia {
-                    Button(mode == .photos ? "Show photos" : "Show videos") { m.selected = mode }.buttonStyle(
-                        ButtonLook(primary: true))
+                if m.groups.isEmpty {
+                    Button("Done") { m.reset() }.buttonStyle(ButtonLook(primary: true))
+                } else {
+                    Button("Not Now") { m.reset() }.buttonStyle(ButtonLook()).frame(width: 112)
+                    if m.available {
+                        importAction
+                    } else if !m.chosen.isEmpty {
+                        Button("Retry Checks") { m.retryChecks() }.buttonStyle(ButtonLook(primary: true))
+                    } else if let mode = m.otherMedia {
+                        Button(mode == .photos ? "Show Photos" : "Show Videos") { m.selected = mode }
+                            .buttonStyle(ButtonLook(primary: true))
+                    }
                 }
             }
         }
@@ -687,6 +698,12 @@ struct Panel: View {
                     if row.num("sortTotal") > 0 {
                         return "\(Int(row.num("sorted"))) of \(Int(row.num("sortTotal"))) sorted"
                     }
+                    if row.num("count") > 0 && row["verified"] != nil {
+                        return "\(Int(row.num("verified"))) of \(Int(row.num("count"))) verified"
+                    }
+                    if row.num("count") > 0 && row["removed"] != nil {
+                        return "\(Int(row.num("removed"))) of \(Int(row.num("count"))) removed"
+                    }
                     return ""
                 }()
                 heading(leftLabel, String(format: "%.0f%%", percent * 100))
@@ -694,18 +711,12 @@ struct Panel: View {
                 ProgressView().controlSize(.small)
             }
             if m.screen == .transfer {
-                if m.committing || phase.hasPrefix("Verifying") || phase == "Rechecking originals"
-                    || row["verified"] != nil
-                {
+                if phase == "Rechecking originals" {
                     HStack {
                         glyph("checkmark.shield", muted)
                         Text("Verified on " + m.prefs.serverName)
                         Spacer()
-                        Text(
-                            m.committing || phase == "Rechecking originals"
-                                ? "Complete"
-                                : "\(Int(row.num("verified"))) of \(Int(row.num("count")))"
-                        ).note()
+                        Text("Complete").note()
                     }
                 }
                 if details {
@@ -755,7 +766,7 @@ struct Panel: View {
                 }
             }
             if (details || m.screen == .scan) && !row.str("file").isEmpty {
-                Text(row.str("file")).lineLimit(2).truncationMode(.middle).fontWeight(.medium)
+                Text(row.str("file")).lineLimit(1).truncationMode(.middle).fontWeight(.medium)
             }
             if details && !row.str("path").isEmpty {
                 Text(m.prefs.libraryName + "/" + row.str("path")).font(
@@ -773,8 +784,8 @@ struct Panel: View {
                             : "All originals stay on this device."
                     ).note()
                 }
-                if m.screen == .scan || phase == "Paused" {
-                    Button(m.screen == .scan ? "Not Now" : "Stop & Keep Originals") {
+                if m.screen == .scan {
+                    Button("Not Now") {
                         m.cancel()
                         m.reset()
                     }.buttonStyle(ButtonLook())
@@ -804,12 +815,14 @@ struct Panel: View {
                 if !m.ejecting { gear }
             }
             if ok {
+                let mediaNoun = m.slotCount(m.volume) > 1 ? "Camera" : "Card"
                 if m.ejected {
                     Text(
                         m.ready
-                            ? "Card ejected. Safe to disconnect."
+                            ? "\(mediaNoun) ejected. Safe to disconnect."
                             : m.moving
-                                ? "Card ejected after cleanup." : "Card ejected. Originals kept on the card."
+                                ? "\(mediaNoun) ejected after cleanup."
+                                : "\(mediaNoun) ejected. Originals kept on the \(mediaNoun.lowercased())."
                     ).note()
                 } else if !m.ejectError.isEmpty {
                     Text(m.ejectError).foregroundStyle(.orange)
@@ -883,8 +896,13 @@ struct Panel: View {
                         }
                     }.font(.callout)
                 }
-                if m.ready { Button("Prepare for Laptop…") { m.open(.laptop) } }
-                if m.canEject { Button(m.slotCount(m.volume) > 1 ? "Eject camera" : "Eject card") { m.eject() } }
+                if m.ready {
+                    Button("Prepare for Laptop…") { m.open(.laptop) }.buttonStyle(ButtonLook())
+                }
+                if m.canEject {
+                    Button(m.slotCount(m.volume) > 1 ? "Eject Camera" : "Eject Card") { m.eject() }
+                        .buttonStyle(ButtonLook())
+                }
                 if !m.ejecting && !m.ejected && m.reviews[m.key(for: m.volume)] != nil && !m.groups.isEmpty {
                     let other = m.otherMedia
                     let label =

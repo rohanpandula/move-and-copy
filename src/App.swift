@@ -124,11 +124,17 @@ final class SizingHostingView<Content: View>: NSHostingView<Content> {
                     self.panel.orderOut(nil)
                     return nil
                 }
-                if event.keyCode == 36 && self.model.screen == .choose && self.model.available {
+                if (event.keyCode == 36 || event.keyCode == 76) && self.model.screen == .choose
+                    && self.model.available
+                {
                     let wantMove = self.model.prefs.defaultMove && !self.model.prefs.copyOnly
                         && self.model.volume.flag("writable")
                     if wantMove {
-                        if !self.model.prefs.confirmMove { self.model.begin(true) }
+                        if self.model.prefs.confirmMove {
+                            self.model.confirmMovePrompt = true
+                        } else {
+                            self.model.begin(true)
+                        }
                     } else {
                         self.model.begin(false)
                     }
@@ -142,6 +148,10 @@ final class SizingHostingView<Content: View>: NSHostingView<Content> {
             guard mods == .command, let key = event.charactersIgnoringModifiers else { return event }
             if key == "," {
                 self.openSettings()
+                return nil
+            }
+            if key == "q" {
+                NSApp.terminate(nil)
                 return nil
             }
             if key == "r" && self.panel.isVisible && self.settingsWindow == nil
@@ -229,7 +239,7 @@ final class SizingHostingView<Content: View>: NSHostingView<Content> {
         window.title = "Move & Copy Settings"
         window.styleMask = [.titled, .closable, .resizable, .miniaturizable]
         window.setContentSize(
-            NSSize(width: 740, height: min(615, (NSScreen.main?.visibleFrame.height ?? 700) - 65)))
+            NSSize(width: 740, height: min(650, (NSScreen.main?.visibleFrame.height ?? 740) - 65)))
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.center()
