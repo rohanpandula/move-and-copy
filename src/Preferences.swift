@@ -106,6 +106,11 @@ struct Preferences: Equatable {
             "graph": graph, "eta": eta, "binary": binary, "sound": sound, "showReceipt": showReceipt,
         ]
         for (key, value) in fields { store.set(value, forKey: key) }
+        // Remove orphaned keys from the retired catalog packager.
+        store.removeObject(forKey: "watchExports")
+        for key in store.dictionaryRepresentation().keys where key.hasPrefix("packaged.") {
+            store.removeObject(forKey: key)
+        }
     }
 
     var environment: [String: String] {

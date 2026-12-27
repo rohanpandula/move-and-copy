@@ -72,27 +72,6 @@ struct ButtonLook: ButtonStyle {
             .opacity(!isEnabled ? 0.45 : configuration.isPressed ? 0.66 : 1).contentShape(Capsule())
     }
 }
-struct Glass: ViewModifier {
-    var radius: CGFloat = 26
-    func body(content: Content) -> some View {
-        content.foregroundStyle(ink)
-            .background(
-                RoundedRectangle(cornerRadius: radius, style: .continuous).fill(
-                    LinearGradient(
-                        colors: [
-                            Color(white: 1).opacity(0.975),
-                            Color(red: 0.953, green: 0.965, blue: 0.99).opacity(0.94),
-                        ], startPoint: .topLeading, endPoint: .bottomTrailing))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(
-                    .white.opacity(0.85), lineWidth: 1.1)
-            )
-            .compositingGroup()
-            .shadow(color: .black.opacity(0.17), radius: 19, y: 10)
-            .shadow(color: .black.opacity(0.12), radius: 2, y: 1)
-    }
-}
 enum Mode: Int, CaseIterable {
     case photos, videos, both
     var photosOn: Bool { self != .videos }

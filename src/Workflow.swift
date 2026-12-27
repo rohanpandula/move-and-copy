@@ -5,9 +5,24 @@ import UserNotifications
 
 // Independent library integrations must describe the exact route they serve.
 // A different host or library never receives commands meant for this plug-in.
+enum HistoryTab: String, CaseIterable {
+    case history = "Recent Imports"
+    case health = "Library Health"
+}
+
+final class HistoryRouter: ObservableObject {
+    @Published var tab: HistoryTab
+    init(_ tab: HistoryTab = .history) { self.tab = tab }
+}
+
 enum LibraryLink {
-    static let support = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
-        "Library/Application Support")
+    static let support: URL = {
+        if let custom = ProcessInfo.processInfo.environment["MC_SUPPORT_DIR"], !custom.isEmpty {
+            return URL(fileURLWithPath: custom, isDirectory: true)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
+            "Library/Application Support")
+    }()
     static let base = support.appendingPathComponent("Move & Copy")
     static let state = base.appendingPathComponent("Lightroom")
     static let plugin = support.appendingPathComponent("Adobe/Lightroom/Modules/FTPDropbox.lrplugin")
@@ -163,12 +178,19 @@ struct ReceiptSummary: Identifiable {
         return raw.replacingOccurrences(of: "_", with: " ")
     }
     var summaryLine: String {
-        guard complete else { return date + " · Incomplete" }
+        summaryLine(active: false)
+    }
+    func summaryLine(active: Bool) -> String {
+        let server = header.str("server")
+        let prefix = server.isEmpty ? [date] : [date, server]
+        guard complete else {
+            return (prefix + [active ? "In progress" : "Incomplete"]).joined(separator: " · ")
+        }
         let n = header.int("count")
-        var parts = [date, n == 1 ? "1 file" : "\(n) files"]
+        var parts = prefix + [n == 1 ? "1 file" : "\(n) files"]
         if bytes > 0 { parts.append(amount(bytes)) }
         if elapsed > 0 { parts.append(formatDuration(elapsed)) }
-        if bytes == 0 && elapsed == 0 { parts[1] += " verified" }
+        if bytes == 0 && elapsed == 0 { parts[parts.count - 1] += " verified" }
         return parts.joined(separator: " · ")
     }
 }
@@ -176,6 +198,7 @@ struct ReceiptSummary: Identifiable {
 struct LibraryPane: View {
     let prefs: Preferences
     var history: Bool
+    var activeReceipt = ""
     @State private var report: J = [:]
     @State private var latest: J = [:]
     @State private var ledger: J = [:]
@@ -238,6 +261,7 @@ struct LibraryPane: View {
     }
     func check(_ url: URL) {
         checking = true
+        backup = ""
         backupReceipt = url
         DispatchQueue.global(qos: .utility).async {
             let info = LibraryLink.call("backup", url.lastPathComponent)
@@ -245,7 +269,7 @@ struct LibraryPane: View {
                 checking = false
                 guard backupReceipt == url else { return }
                 backup =
-                    info.num("count") > 0
+                    info.int("count") > 0
                     ? "\(info.int("verified")) of \(info.int("count")) backup files verified by SHA-256."
                     : "Backup check unavailable."
             }
@@ -265,7 +289,7 @@ struct LibraryPane: View {
     @ViewBuilder var body: some View {
         Section {
             HStack {
-                Text(prefs.libraryName + " on " + prefs.serverName)
+                Text(history && !LibraryLink.supportsHistory ? "Receipts on this Mac" : prefs.libraryName + " on " + prefs.serverName)
                 Spacer()
                 if loading {
                     ProgressView().controlSize(.small)
@@ -284,17 +308,20 @@ struct LibraryPane: View {
             ShootList(ledger: ledger, history: history, loading: loading)
         }
         if history {
-            Section("Recent receipts on this Mac") {
+            Section(LibraryLink.supportsHistory ? "Recent receipts on this Mac" : "Imports") {
                 if recent.isEmpty && !loading { Text("No receipts yet.") }
                 ForEach(recent) { item in
+                    let isActive = !activeReceipt.isEmpty && item.id.path == activeReceipt
                     HStack {
                         line(
-                            item.complete ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
+                            item.complete
+                                ? "checkmark.circle.fill"
+                                : isActive ? "arrow.up.circle.fill" : "exclamationmark.triangle.fill",
                             item.title + " · " + item.header.str("operation"),
-                            item.summaryLine,
-                            !item.complete)
+                            item.summaryLine(active: isActive),
+                            !item.complete && !isActive)
                         Spacer()
-                        Button("View Receipt") { NSWorkspace.shared.activateFileViewerSelecting([item.id]) }
+                        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([item.id]) }
                     }
                 }
             }
@@ -318,9 +345,9 @@ struct LibraryPane: View {
                             ? "No pending XMP saves"
                             : xmp == "unknown"
                                 ? "XMP status unavailable" : "\(xmp) XMP writes need attention",
-                        "Lightroom Classic catalog · \(Int(report.num("videoErrors"))) video errors excluded",
+                        "Lightroom Classic catalog · \(report.int("videoErrors")) video errors excluded",
                         xmp != "0")
-                    let pending = Int(report.num("pending"))
+                    let pending = report.int("pending")
                     line(
                         pending == 0 ? "checkmark.circle.fill" : "clock",
                         pending == 0 ? "Import queue clear" : "\(pending) waiting to import",
@@ -363,15 +390,15 @@ struct LibraryPane: View {
                         Text("TIFF check unavailable.")
                     }
                 }
-                if latest.num("total") > 0 {
+                if latest.int("total") > 0 {
                     Section("Latest photo import · " + latest.str("camera")) {
                         LabeledContent(
                             "In Lightroom",
-                            value: "\(Int(latest.num("imported"))) of \(Int(latest.num("total")))"
+                            value: "\(latest.int("imported")) of \(latest.int("total"))"
                         )
                         LabeledContent(
                             "Previews ready",
-                            value: "\(Int(latest.num("ready"))) of \(Int(latest.num("total")))")
+                            value: "\(latest.int("ready")) of \(latest.int("total"))")
                         Button("Open Lightroom Classic") { LibraryLink.open() }
                     }
                 }
@@ -390,7 +417,7 @@ struct LibraryPane: View {
                             Button(checking ? "Checking…" : "Verify Backup") { check(item.id) }.disabled(
                                 checking)
                         }
-                        if !backup.isEmpty && backupReceipt == item.id { Text(backup) }
+                        if !checking && !backup.isEmpty && backupReceipt == item.id { Text(backup) }
                     }
                 }
             }
@@ -482,8 +509,8 @@ private struct ShootList: View {
                     ForEach(changes, id: \.self) { Text($0).textSelection(.enabled) }
                 }
             }
-            if ledger.num("seeding") > 0 {
-                Text("Building the file index · \(Int(ledger.num("seeding"))) remaining").foregroundStyle(
+            if ledger.int("seeding") > 0 {
+                Text("Building the file index · \(ledger.int("seeding")) remaining").foregroundStyle(
                     .secondary)
             }
             if shoots.isEmpty && !loading {
@@ -505,7 +532,7 @@ private struct ShootRow: View {
     @State private var expanded = false
     @State private var opening = false
     @State private var message = ""
-    func count(_ key: String) -> Int { Int(shoot.num(key)) }
+    func count(_ key: String) -> Int { shoot.int(key) }
     func ratio(_ key: String, _ total: String = "photos") -> String { "\(count(key)) of \(count(total))" }
     var summary: String {
         var parts = [count("card") == 0 ? "FTP" : count("server") == 0 ? "Card" : "Card + FTP"]
@@ -605,5 +632,46 @@ private struct ShootRow: View {
                 }
             }
         }
+    }
+}
+
+struct HistoryView: View {
+    let prefs: Preferences
+    @ObservedObject var router: HistoryRouter
+    var activeReceipt = ""
+    let close: () -> Void
+    private var linked: Bool { LibraryLink.matches(prefs) }
+    var body: some View {
+        let effectiveTab: HistoryTab = linked ? router.tab : .history
+        VStack(spacing: 0) {
+            HStack {
+                Text(effectiveTab.rawValue).font(.title2.bold())
+                Spacer()
+                if linked {
+                    Picker("View", selection: $router.tab) {
+                        ForEach(HistoryTab.allCases, id: \.self) { t in
+                            Text(t.rawValue).tag(t)
+                        }
+                    }.pickerStyle(.segmented).labelsHidden().frame(width: 240)
+                }
+            }.padding(.horizontal, 22).padding(.top, 20).padding(.bottom, 10)
+            Form {
+                LibraryPane(prefs: prefs, history: effectiveTab == .history, activeReceipt: activeReceipt)
+            }.formStyle(.grouped).id(effectiveTab)
+            Divider()
+            HStack {
+                if effectiveTab == .history {
+                    Button("Show Receipts Folder") {
+                        let url = LibraryLink.base.appendingPathComponent("Receipts")
+                        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                Spacer()
+                Button("Close") { close() }.keyboardShortcut(.cancelAction)
+            }.padding(.horizontal, 18).padding(.vertical, 13)
+        }
+        .frame(minWidth: 580, idealWidth: 640, minHeight: 440, idealHeight: 560)
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 }

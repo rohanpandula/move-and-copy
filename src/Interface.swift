@@ -4,7 +4,6 @@ import SwiftUI
 struct Panel: View {
     @ObservedObject var m: Agent
     @State var expanded = false
-    @State var reviewing = false
     @State var details = false
     func quantity(_ n: Int, _ noun: String) -> String {
         String(n) + " " + noun + (n == 1 ? "" : "s")
@@ -48,7 +47,7 @@ struct Panel: View {
             }
             Spacer()
             gear
-            if reviewing || m.groups.isEmpty {
+            if m.reviewing {
                 icon("arrow.clockwise", "Scan again") { m.scan(m.volume) }
             }
         }
@@ -123,8 +122,10 @@ struct Panel: View {
             }
             Divider()
             HStack {
-                Button("Recent Imports") { m.open(.history) }
-                Button("Library Health") { m.open(.health) }
+                Button("Recent Imports") { m.openHistory(.history) }
+                if m.linked {
+                    Button("Library Health") { m.openHistory(.health) }
+                }
                 Menu("More") {
                     Button("Refresh Drives") { m.discover() }
                     Button("Check Server") { m.health() }
@@ -141,8 +142,7 @@ struct Panel: View {
         if !m.receipt.isEmpty && fm.fileExists(atPath: m.receipt) {
             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: m.receipt)])
         } else {
-            let u = fm.homeDirectoryForCurrentUser.appendingPathComponent(
-                "Library/Application Support/Move & Copy/Receipts")
+            let u = LibraryLink.base.appendingPathComponent("Receipts")
             try? fm.createDirectory(at: u, withIntermediateDirectories: true)
             NSWorkspace.shared.open(u)
         }
@@ -333,15 +333,17 @@ struct Panel: View {
     }
     @ViewBuilder var importAction: some View {
         let count = m.copyCount
+        let totalFiles = m.chosen.reduce(0) { $0 + $1.files.count }
         let canMove = !m.prefs.copyOnly && m.volume.flag("writable")
         let primaryMove = canMove && m.prefs.defaultMove
+        let scopeSuffix = totalFiles > m.chosen.count ? " (\(totalFiles) files)" : ""
         let label =
             primaryMove
             ? (count == 0
-                ? "Verify & Clear \(m.chosen.count) " + (m.chosen.count == 1 ? "Item" : "Items")
+                ? "Verify & Remove \(m.chosen.count) " + (m.chosen.count == 1 ? "Item" : "Items")
                 : "Move \(m.chosen.count) " + (m.chosen.count == 1 ? "Item" : "Items"))
             : (count == 0
-                ? "Verify \(m.chosen.count) " + (m.chosen.count == 1 ? "Item" : "Items")
+                ? "Check \(m.chosen.count) " + (m.chosen.count == 1 ? "Item" : "Items")
                 : "Copy \(count) " + (count == 1 ? "Item" : "Items"))
         HStack(spacing: 0) {
             Button {
@@ -359,7 +361,7 @@ struct Panel: View {
                 Menu {
                     if primaryMove {
                         Button(
-                            "Move · Remove all \(m.chosen.count) selected items after verification",
+                            "Move · Remove all \(m.chosen.count) selected items\(scopeSuffix) after verification",
                             role: .destructive
                         ) {
                             if m.prefs.confirmMove { m.confirmMovePrompt = true } else { m.begin(true) }
@@ -370,7 +372,7 @@ struct Panel: View {
                         Button("Copy · Keep originals") { m.begin(false) }
                         Divider()
                         Button(
-                            "Move · Remove all \(m.chosen.count) selected items after verification",
+                            "Move · Remove all \(m.chosen.count) selected items\(scopeSuffix) after verification",
                             role: .destructive
                         ) {
                             if m.prefs.confirmMove { m.confirmMovePrompt = true } else { m.begin(true) }
@@ -389,7 +391,7 @@ struct Panel: View {
                 Button("Move", role: .destructive) { m.begin(true) }
             } message: {
                 Text(
-                    "Move removes all selected originals, including duplicates and matched camera files, after verification on \(m.prefs.serverName)."
+                    "Move removes all \(m.chosen.count) selected items\(scopeSuffix), including duplicates and matched camera files, after verification on \(m.prefs.serverName)."
                 )
             }
     }
@@ -397,9 +399,11 @@ struct Panel: View {
         VStack(alignment: .leading, spacing: 13) {
             hero
             if !m.groups.isEmpty {
-                if !reviewing {
+                if !m.reviewing {
                     film
-                    Selection(value: $m.selected)
+                    if !m.pics.isEmpty && !m.movies.isEmpty {
+                        Selection(value: $m.selected)
+                    }
                 }
                 if m.chosen.isEmpty {
                     Text("No files in this selection.").note()
@@ -416,18 +420,18 @@ struct Panel: View {
                         }
                         Spacer()
                         Button {
-                            reviewing.toggle()
+                            m.reviewing.toggle()
                         } label: {
-                            Text(reviewing ? "‹ Back" : "Review ›")
+                            Text(m.reviewing ? "‹ Back" : "View Files ›")
                         }.buttonStyle(.plain).foregroundStyle(Color.accentColor)
                     }
                     Divider()
-                    if reviewing {
+                    if m.reviewing {
                         heading("Destinations", unknown ? "Check required" : amount(m.newBytes) + " to copy")
                         Text(m.prefs.library).note().textSelection(.enabled)
                         destinations
                     } else {
-                        pathSummary(m.chosen.map { folder($0) }, label: unknown ? "Planned folder" : "Final folder")
+                        pathSummary(m.chosen.map { folder($0) }, label: unknown ? "Planned folder" : "Destination")
                         if m.selected.photosOn && !m.pics.isEmpty && m.linked {
                             Divider()
                             HStack(spacing: 9) {
@@ -465,7 +469,7 @@ struct Panel: View {
                 Text("No eligible photos or videos found.").note()
             }
             if let excluded = m.doc["held"] as? [String], !excluded.isEmpty {
-                Button(held ? "Hide Skipped Files" : "\(excluded.count) Skipped for Review") {
+                Button(held ? "Hide Skipped Files" : "\(excluded.count) \(excluded.count == 1 ? "File" : "Files") Will Stay on Card") {
                     held.toggle()
                 }.buttonStyle(.plain).foregroundStyle(.orange)
                 if held {
@@ -477,15 +481,16 @@ struct Panel: View {
                 }
             }
             if !m.pending.isEmpty {
-                Text(quantity(m.pending.count, "more connected volume") + " waiting.").note()
+                Text(quantity(m.pending.count, "more device") + " waiting.").note()
             }
-            if m.available {
-                if m.outOfServerSpace {
-                    Label(
-                        "Needs \(amount(m.newBytes)) — only \(amount(m.serverFreeBytes)) free on \(m.prefs.serverName).",
-                        systemImage: "exclamationmark.triangle.fill"
-                    ).font(.system(size: 12)).foregroundStyle(.red)
-                } else if m.lowServerSpace {
+            if !m.chosen.isEmpty && m.outOfServerSpace && !m.reviewing {
+                Label(
+                    "Needs \(amount(m.newBytes)) — only \(amount(m.serverFreeBytes)) free on \(m.prefs.serverName).",
+                    systemImage: "exclamationmark.triangle.fill"
+                ).font(.system(size: 12)).foregroundStyle(.red)
+            }
+            if m.available && !m.reviewing {
+                if m.lowServerSpace {
                     Label(
                         "Low space on \(m.prefs.serverName): about \(amount(max(0, m.serverFreeBytes - m.newBytes))) will remain after copying.",
                         systemImage: "exclamationmark.triangle"
@@ -502,18 +507,17 @@ struct Panel: View {
                 if m.copyCount == 0 && !m.chosen.isEmpty {
                     Label(
                         primaryMove
-                            ? "All selected items appear to be on \(m.prefs.serverName) — Move verifies and clears them."
-                            : "All selected items appear to be on \(m.prefs.serverName) — run Copy to verify.",
+                            ? "All selected items appear to be on \(m.prefs.serverName) — Move verifies and removes them."
+                            : "All selected items appear to be on \(m.prefs.serverName) — Check verifies matches.",
                         systemImage: "checkmark.seal.fill"
                     ).font(.system(size: 12)).foregroundStyle(green)
                 }
                 Text(
                     primaryMove
                         ? "Move removes all selected originals after verification, including matches. Use the menu for Copy."
-                        : "Copy keeps your originals."
-                            + (!canMove
-                                ? " Copy only."
-                                : " Move removes all selected originals after verification, including matches.")
+                        : !canMove
+                            ? "All originals will stay on this device."
+                            : "Copy keeps your originals. Move removes all selected originals after verification."
                 ).note()
                 if m.wholeCard && m.canEject && m.prefs.ejectCamera {
                     Text(
@@ -526,9 +530,13 @@ struct Panel: View {
                 if m.groups.isEmpty {
                     Button("Scan Again") { m.scan(m.volume) }.buttonStyle(ButtonLook())
                     Button("Done") { m.reset() }.buttonStyle(ButtonLook(primary: true))
+                } else if m.reviewing {
+                    Button("‹ Back to Summary") { m.reviewing = false }.buttonStyle(ButtonLook(primary: true))
                 } else {
-                    Button("Not Now") { m.reset() }.buttonStyle(ButtonLook()).frame(width: 112)
-                    if m.available {
+                    Button("Review Later") { m.reset() }.buttonStyle(ButtonLook()).frame(width: 118)
+                    if m.outOfServerSpace && !m.chosen.isEmpty {
+                        Button("Check Space Again") { m.health() }.buttonStyle(ButtonLook(primary: true))
+                    } else if m.available {
                         importAction
                     } else if !m.chosen.isEmpty {
                         Button("Retry Checks") { m.retryChecks() }.buttonStyle(ButtonLook(primary: true))
@@ -562,7 +570,7 @@ struct Panel: View {
         let showSort = m.selected.photosOn && !m.pics.isEmpty
         let steps: [(Int, String)] =
             [(0, "Copy")] + (showSort ? [(1, "Sort")] : []) + [(2, "Verify")]
-            + (m.moving ? [(3, "Clear")] : [])
+            + (m.moving ? [(3, "Remove")] : [])
         let current = pipelineStepIndex(phase)
         HStack(spacing: 6) {
             ForEach(Array(steps.enumerated()), id: \.offset) { idx, item in
@@ -774,8 +782,7 @@ struct Panel: View {
                     Spacer()
                     if !m.committing {
                         Button("Stop") {
-                            m.cancel()
-                            m.reset()
+                            m.stopTransfer()
                         }
                         .buttonStyle(.plain)
                         .foregroundStyle(.red.opacity(0.9))
@@ -799,7 +806,7 @@ struct Panel: View {
                     ).note()
                 }
                 if m.screen == .scan {
-                    Button("Not Now") {
+                    Button("Cancel Scan") {
                         m.cancel()
                         m.reset()
                     }.buttonStyle(ButtonLook())
@@ -826,7 +833,8 @@ struct Panel: View {
                     ).foregroundStyle(ok ? green : .orange)
                 }
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(ok ? title : "Transfer stopped").font(.system(size: 19, weight: .semibold))
+                    Text(ok ? title : (m.stoppedByUser ? "Import stopped" : "Transfer stopped"))
+                        .font(.system(size: 19, weight: .semibold))
                     Text(m.title).note()
                 }
                 Spacer()
@@ -834,6 +842,9 @@ struct Panel: View {
             }
             if ok {
                 let mediaNoun = m.slotCount(m.volume) > 1 ? "Camera" : "Card"
+                let removedCount = r.int("removed")
+                let totalCount = r.int("count")
+                let quickCount = r.int("quickVerified")
                 if m.ejecting {
                     Text("Keep the \(mediaNoun.lowercased()) connected until ejection finishes.").note()
                 } else if m.ejected {
@@ -841,7 +852,7 @@ struct Panel: View {
                         m.ready
                             ? "\(mediaNoun) ejected. Safe to disconnect."
                             : m.moving
-                                ? "\(mediaNoun) ejected after cleanup."
+                                ? "\(mediaNoun) ejected. \(quantity(removedCount, "original")) removed."
                                 : "\(mediaNoun) ejected. Originals kept on the \(mediaNoun.lowercased())."
                     ).note()
                 } else if !m.ejectError.isEmpty {
@@ -852,40 +863,61 @@ struct Panel: View {
                 if m.ready && !m.moving && m.wholeCard && !m.thumbnails.isEmpty && !m.groups.isEmpty {
                     film
                 }
-                heading("Verified on \(m.prefs.serverName)", quantity(Int(r.num("count")), "file"))
+                let resultHeading =
+                    quickCount > 0 && quickCount == totalCount
+                    ? "Matched on \(m.prefs.serverName)"
+                    : "Verified on \(m.prefs.serverName)"
+                heading(resultHeading, quantity(totalCount, "file"))
+                let removedSummary = removedCount == 0 ? "All originals kept" : "\(removedCount) originals removed"
+                let quickSuffix = quickCount > 0 ? " · \(quickCount) quick-matched" : ""
                 Text(
-                    "\(Int(r.num("new"))) copied · \(Int(r.num("existing"))) already there · \(Int(r.num("removed"))) originals removed"
+                    "\(r.int("new")) copied · \(r.int("existing")) already there · \(removedSummary)"
+                        + quickSuffix
                         + (r.num("elapsed") > 0
                             ? " · " + (r.num("bytes") > 0 ? amount(r.num("bytes")) + " in " : "")
                                 + formatDuration(r.num("elapsed"))
                             : "")
                 ).note()
+                if !m.completedHeld.isEmpty {
+                    Button(
+                        held
+                            ? "Hide Skipped Files"
+                            : "\(quantity(m.completedHeld.count, "skipped file")) remained on card — review before formatting"
+                    ) { held.toggle() }
+                    .buttonStyle(.plain).foregroundStyle(.orange).font(.system(size: 12))
+                    if held {
+                        ScrollView {
+                            Text(m.completedHeld.joined(separator: "\n")).note().textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }.frame(maxHeight: min(96, CGFloat(m.completedHeld.count) * 18 + 6))
+                    }
+                }
                 if !r.str("lightroomError").isEmpty {
                     Text(r.str("lightroomError")).foregroundStyle(.orange).font(.system(size: 12))
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if m.linked {
-                    let checked = Int(m.backup.num("verified"))
-                    let total = Int(m.backup.num("count"))
+                    let checked = m.backup.int("verified")
+                    let total = m.backup.int("count")
                     heading(
                         "Backup",
                         total > 0
                             ? "\(checked) of \(total) verified"
                             : m.backup.isEmpty ? "Checking…" : "Unavailable")
-                    if m.backup.num("mismatched") > 0 {
+                    if m.backup.int("mismatched") > 0 {
                         Text("A backup checksum differs. Keep the originals and review the receipt.")
                             .foregroundStyle(.orange)
                     } else if total > checked {
                         Text("Waiting for the scheduled backup. Recheck in Library Health.").note()
                     }
                 }
-                if r.num("videos") > 0 {
-                    heading("Videos saved", quantity(Int(r.num("videos")), "clip"))
+                if r.int("videos") > 0 {
+                    heading("Videos saved", quantity(r.int("videos"), "clip"))
                 }
                 if m.awaiting {
                     Divider()
                     let total = (r["photos"] as? [String])?.count ?? 0
-                    let ready = Int(m.preview.num("ready"))
+                    let ready = m.preview.int("ready")
                     heading("Lightroom Classic", "\(ready) of \(total) previews")
                     if !m.ready {
                         ProgressView(value: Double(ready), total: Double(max(1, total)))
@@ -975,7 +1007,6 @@ struct Panel: View {
             Color(nsColor: .windowBackgroundColor).opacity(0.45)
         )
         .onChange(of: m.screen) {
-            reviewing = false
             details = false
             expanded = false
             held = false

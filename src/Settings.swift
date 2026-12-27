@@ -3,21 +3,15 @@ import ServiceManagement
 import SwiftUI
 
 enum SettingsPage: String, CaseIterable {
-    case history = "Recent Imports"
-    case health = "Library Health"
     case general = "General"
-    case server = "Server"
-    case folders = "Folders"
+    case server = "Destination"
     case drives = "Drives"
     case transfers = "Transfers"
     case lightroom = "Lightroom"
     var symbol: String {
         switch self {
-        case .health: "waveform.path.ecg"
-        case .history: "clock"
         case .general: "gearshape"
         case .server: "server.rack"
-        case .folders: "folder"
         case .drives: "externaldrive"
         case .transfers: "arrow.left.arrow.right"
         case .lightroom: "camera.aperture"
@@ -77,20 +71,26 @@ struct SettingsView: View {
     @State var draft: Preferences
     @ObservedObject var router: SettingsRouter
     var readOnly = false
+    var lockReason = "a transfer is in progress"
     let finish: (Preferences?) -> Void
-    init(draft: Preferences, page: SettingsPage, readOnly: Bool = false, finish: @escaping (Preferences?) -> Void) {
+    init(draft: Preferences, page: SettingsPage, readOnly: Bool = false, lockReason: String = "a transfer is in progress", finish: @escaping (Preferences?) -> Void) {
         _draft = State(initialValue: draft)
         self.router = SettingsRouter(page)
         self.readOnly = readOnly
+        self.lockReason = lockReason
         self.finish = finish
     }
-    init(draft: Preferences, router: SettingsRouter, readOnly: Bool = false, finish: @escaping (Preferences?) -> Void) {
+    init(draft: Preferences, router: SettingsRouter, readOnly: Bool = false, lockReason: String = "a transfer is in progress", finish: @escaping (Preferences?) -> Void) {
         _draft = State(initialValue: draft)
         self.router = router
         self.readOnly = readOnly
+        self.lockReason = lockReason
         self.finish = finish
     }
-    private var page: SettingsPage { router.page }
+    private var page: SettingsPage {
+        let p = router.page
+        return (p == .lightroom && !LibraryLink.matches(draft.normalized)) ? .server : p
+    }
     @State private var presets = PresetOptions.load()
     @State private var originalPresets = PresetOptions.load()
     @State private var error = ""
@@ -100,18 +100,16 @@ struct SettingsView: View {
     @State private var drives = [ExternalDrive]()
     @State private var refreshing = false
     @State private var newID = ""
+    @State private var showAddUUID = false
+    @State private var showCustomFolders = false
     @State private var login = LoginItem.active
     @State private var originalLogin = LoginItem.active
     @State private var pluginMode = LibraryLink.mode
 
-    private static let support = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support")
-    private static let plugin = support.appendingPathComponent(
-        "Adobe/Lightroom/Modules/FTPDropbox.lrplugin")
+    private static var support: URL { LibraryLink.support }
     private var pages: [SettingsPage] {
-        SettingsPage.allCases.filter {
-            $0 != .lightroom || FileManager.default.fileExists(atPath: Self.plugin.path)
-        }
+        let matched = LibraryLink.matches(draft.normalized)
+        return SettingsPage.allCases.filter { $0 != .lightroom || matched }
     }
 
     var body: some View {
@@ -143,18 +141,15 @@ struct SettingsView: View {
                 Divider()
                 VStack(alignment: .leading, spacing: 0) {
                     Text(page.rawValue).font(.title2.bold()).padding(.horizontal, 22).padding(.top, 20)
-                    if readOnly && ![SettingsPage.history, .health].contains(page) {
-                        Label("Transfer in progress — preference changes are locked.", systemImage: "lock.fill")
+                    if readOnly {
+                        Label("Settings are locked while \(lockReason).", systemImage: "lock.fill")
                             .font(.callout).foregroundStyle(.secondary)
                             .padding(.horizontal, 22).padding(.top, 6)
                     }
                     Form {
                         switch page {
-                        case .history, .health:
-                            LibraryPane(prefs: Preferences.load(), history: page == .history)
                         case .general: general.disabled(readOnly)
                         case .server: server.disabled(readOnly)
-                        case .folders: folders.disabled(readOnly)
                         case .transfers: transfers.disabled(readOnly)
                         case .drives: driveSettings.disabled(readOnly)
                         case .lightroom: lightroom.disabled(readOnly)
@@ -167,9 +162,6 @@ struct SettingsView: View {
                 if !error.isEmpty {
                     Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.red).font(.callout)
                         .fixedSize(horizontal: false, vertical: true)
-                } else if readOnly {
-                    Label("Transfer in progress — settings are read-only.", systemImage: "lock")
-                        .foregroundStyle(.secondary).font(.callout)
                 }
                 Spacer()
                 Button(readOnly ? "Close" : "Cancel") { finish(nil) }.keyboardShortcut(.cancelAction)
@@ -227,7 +219,7 @@ struct SettingsView: View {
             Text("Startup")
         } footer: {
             Text(
-                "With automatic scanning off, choose Scan from the menu bar. Every transfer waits for your approval."
+                "Automatic scanning applies to cameras and memory cards. Other external drives appear in the menu bar with a Scan button, and every transfer waits for your approval."
             )
         }
         Section("Media") {
@@ -260,9 +252,14 @@ struct SettingsView: View {
 
     @ViewBuilder private var server: some View {
         Section {
-            field("SSH host", "Alias or user@host", $draft.host)
+            Text(
+                "Imports to a Linux server or NAS over SSH. Your server needs two folders (incoming and sorted). Importing photos also requires a photo-sorting service; videos import directly."
+            )
+            .font(.callout).foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            field("Server address (SSH)", "Alias or user@host", $draft.host)
             field("Port", "Use SSH configuration", $draft.port)
-            field("Library path", Preferences().library, $draft.library)
+            field("Library path on server", Preferences().library, $draft.library)
         } header: {
             Text("Connection")
         } footer: {
@@ -272,7 +269,7 @@ struct SettingsView: View {
         }
         Section {
             HStack {
-                Button("Test Connection") { test() }.disabled(testing)
+                Button("Check Server & Folders") { test() }.disabled(testing)
                 if testing { ProgressView().controlSize(.small) }
                 if !testResult.isEmpty {
                     Label(
@@ -283,16 +280,38 @@ struct SettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            Text("Checks the current host and folders without saving changes or writing files.").font(
+            Text("Checks SSH access and both folders without writing files. Does not verify the photo-sorting service.").font(
                 .callout
             ).foregroundStyle(.secondary)
         }
+        Section("Destination preview") {
+            let p = draft.normalized
+            preview(
+                "Photos via the sorter", "photo",
+                [p.library + "/" + p.inbox + "/", "→ " + p.sorted + "/YYYY-MM-DD/{raw,jpg,heif}/"])
+            preview(
+                "Videos and camera files", "video",
+                [p.library + "/" + p.sorted + "/YYYY-MM-DD/" + p.clips + "/"])
+            DisclosureGroup("Customize Folder Names", isExpanded: $showCustomFolders) {
+                field("Incoming photos", "incoming", $draft.inbox)
+                field("Organized library", "sorted", $draft.sorted)
+                field("Video subfolder", "video", $draft.clips)
+                Stepper(
+                    "Wait up to \(draft.sortMinutes) min for photo sorting", value: $draft.sortMinutes,
+                    in: 1...120)
+                Button("Restore Folder Names") {
+                    draft.inbox = "incoming"
+                    draft.sorted = "sorted"
+                    draft.clips = "video"
+                }
+            }
+        }
         Section("Photo sorting") {
             Text(
-                "Photos need a sorter on your server, such as FTP Camera Dropbox. Videos go directly into dated folders."
+                "Photos need a service that organizes incoming photos into dated folders, such as FTP Camera Dropbox. Videos go directly into dated folders."
             )
             Link(
-                "Set up FTP Camera Dropbox ↗",
+                "How to set up photo sorting ↗",
                 destination: URL(string: "https://github.com/rohanpandula/FTP-Camera-Dropbox#quickstart")!)
         }
     }
@@ -320,34 +339,6 @@ struct SettingsView: View {
             }
         }
     }
-
-    @ViewBuilder private var folders: some View {
-        Section {
-            field("Photo inbox", "incoming", $draft.inbox)
-            field("Sorted library", "sorted", $draft.sorted)
-            field("Video folder", "video", $draft.clips)
-            Button("Restore Folder Names") {
-                draft.inbox = "incoming"
-                draft.sorted = "sorted"
-                draft.clips = "video"
-            }
-        } header: {
-            Text("Folder names")
-        } footer: {
-            Text(
-                "Match the inbox and sorted folder to your server. Changes here leave the sorter, Lightroom and existing files untouched."
-            )
-        }
-        Section("Destination preview") {
-            let p = draft.normalized
-            preview(
-                "Photos via the sorter", "photo",
-                [p.library + "/" + p.inbox + "/", "→ " + p.sorted + "/YYYY-MM-DD/{raw,jpg,heif}/"])
-            preview(
-                "Videos and camera files", "video",
-                [p.library + "/" + p.sorted + "/YYYY-MM-DD/" + p.clips + "/"])
-        }
-    }
     private func preview(_ title: String, _ icon: String, _ lines: [String]) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Label(title, systemImage: icon).fontWeight(.medium)
@@ -361,20 +352,17 @@ struct SettingsView: View {
         Section {
             Toggle("Copy only", isOn: $draft.copyOnly)
             Toggle("Default action is Move", isOn: $draft.defaultMove).disabled(draft.copyOnly)
-            Toggle("Ask again before Move", isOn: $draft.confirmMove).disabled(draft.copyOnly)
-            Toggle("Re-read originals before deleting on Move", isOn: $draft.recheckMove).disabled(
+            Toggle("Confirm before removing originals", isOn: $draft.confirmMove).disabled(draft.copyOnly)
+            Toggle("Check originals again before removal", isOn: $draft.recheckMove).disabled(
                 draft.copyOnly)
             Toggle("Fast Move for already-uploaded videos (FTP)", isOn: $draft.fastVideoMove).disabled(
                 draft.copyOnly)
-            Toggle("Write portable import manifest on cards", isOn: $draft.cardManifest)
-            Stepper(
-                "Wait for photo sorting up to \(draft.sortMinutes) min", value: $draft.sortMinutes,
-                in: 1...120)
+            Toggle("Save import record on memory cards", isOn: $draft.cardManifest)
         } header: {
             Text("Originals")
         } footer: {
             Text(
-                "Copy only hides Move. Move removes selected originals after server SHA-256 verification. Turning off re-read skips the second full card read; Fast Move and portable manifests use sampled card checks paired with server SHA-256. A sorter timeout keeps originals in place."
+                "Copy only hides Move. Move removes selected originals after server SHA-256 verification. Turning off the second check skips re-reading originals after upload; Fast Move checks existing clips with a sampled original read paired with server SHA-256 (companion files are always fully verified). Import records are hidden files on writable cards that speed up repeat Move checks."
             )
         }
         Section("Progress") {
@@ -434,7 +422,7 @@ struct SettingsView: View {
             )
         }
         let offline = draft.excluded.subtracting(drives.flatMap { $0.related })
-        Section("Other exclusions") {
+        Section("Ignored drives (disconnected)") {
             ForEach(offline.sorted(), id: \.self) { id in
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {
@@ -449,71 +437,68 @@ struct SettingsView: View {
                     }
                 }
             }
-            HStack {
-                TextField("Volume or partition UUID", text: $newID).textFieldStyle(.roundedBorder)
-                Button("Add") {
-                    guard let id = UUID(uuidString: newID.trimmingCharacters(in: .whitespacesAndNewlines))
-                    else {
-                        error = "Enter a valid volume or partition UUID."
-                        return
-                    }
-                    draft.excluded.insert(id.uuidString)
-                    newID = ""
-                }.disabled(newID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            if offline.isEmpty {
+                Text("No disconnected ignored drives.").foregroundStyle(.secondary)
+            }
+            DisclosureGroup("Add a Drive by ID…", isExpanded: $showAddUUID) {
+                HStack {
+                    TextField("Volume or partition UUID", text: $newID).textFieldStyle(.roundedBorder)
+                    Button("Add") {
+                        guard let id = UUID(uuidString: newID.trimmingCharacters(in: .whitespacesAndNewlines))
+                        else {
+                            error = "Enter a valid volume or partition UUID."
+                            return
+                        }
+                        draft.excluded.insert(id.uuidString)
+                        newID = ""
+                    }.disabled(newID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
             }
         }
     }
 
     @ViewBuilder private var lightroom: some View {
-        if LibraryLink.matches(draft.normalized) {
+        Section {
+            Toggle("Prepare new photos in Lightroom Classic", isOn: $draft.prepare)
+            Picker("Preview size", selection: $presets.width) {
+                Text("1,440 px").tag(1440)
+                Text("2,560 px").tag(2560)
+                Text("3,840 px").tag(3840)
+            }
+            Toggle("Notify me when photos are ready", isOn: $draft.notifyReady)
+        } header: {
+            Text("After import")
+        } footer: {
+            Text(
+                "Lightroom requests JPEG previews at this size. Turn preparation off to skip new photos copied by this app. Wireless imports keep their own settings."
+            )
+        }
+        if LibraryLink.supportsHistory {
             Section {
-                Toggle("Prepare new photos in Lightroom Classic", isOn: $draft.prepare)
-                Picker("Preview size", selection: $presets.width) {
-                    Text("1,440 px").tag(1440)
-                    Text("2,560 px").tag(2560)
-                    Text("3,840 px").tag(3840)
-                }
-                Toggle("Notify me when photos are ready", isOn: $draft.notifyReady)
+                Toggle("Repair missing previews and retry failed TIFFs", isOn: $draft.repairLibrary)
+                Toggle("Check for replaced files", isOn: $draft.checkReplacements)
+                Toggle("Telegram when a decision is needed", isOn: $draft.telegramDecisions)
             } header: {
-                Text("After import")
+                Text("Library checks")
             } footer: {
-                Text(
-                    "Lightroom requests JPEG previews at this size. Turn preparation off to skip new photos copied by this app. Wireless imports keep their own settings."
-                )
+                Text("While Move & Copy runs, it checks every five minutes and can reconnect the share. Replacement checks build a SHA-256 index in the background. Changes are flagged for review. Alerts use your upload bot.")
             }
-            if LibraryLink.supportsHistory {
-                Section {
-                    Toggle("Repair missing previews and retry failed TIFFs", isOn: $draft.repairLibrary)
-                    Toggle("Check for replaced files", isOn: $draft.checkReplacements)
-                    Toggle("Telegram when a decision is needed", isOn: $draft.telegramDecisions)
-                } header: {
-                    Text("Library checks")
-                } footer: {
-                    Text("While Move & Copy runs, it checks every five minutes and can reconnect the share. Replacement checks build a SHA-256 index in the background. Changes are flagged for review. Alerts use your upload bot.")
+        }
+        Section {
+            ForEach(presets.cameras.keys.sorted(), id: \.self) { key in
+                LabeledContent(presets.cameras[key] ?? key) {
+                    CameraPresetPicker(
+                        names: presets.names,
+                        choice: Binding(
+                            get: { presets.choices[key] ?? "" }, set: { presets.choices[key] = $0 }))
                 }
             }
-            Section {
-                ForEach(presets.cameras.keys.sorted(), id: \.self) { key in
-                    LabeledContent(presets.cameras[key] ?? key) {
-                        CameraPresetPicker(
-                            names: presets.names,
-                            choice: Binding(
-                                get: { presets.choices[key] ?? "" }, set: { presets.choices[key] = $0 }))
-                    }
-                }
-            } header: {
-                Text("Camera presets")
-            } footer: {
-                Text(
-                    "For new RAW files without saved edits. Open Lightroom Classic to refresh the list of installed presets."
-                )
-            }
-        } else {
-            Section {
-                Text("Current library isn’t linked to FTPDropbox. Configure the matching server and library path to enable Lightroom preview and preset options.")
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+        } header: {
+            Text("Camera presets")
+        } footer: {
+            Text(
+                "For new RAW files without saved edits. Open Lightroom Classic to refresh the list of installed presets."
+            )
         }
         Section("FTPDropbox plug-in") {
             LabeledContent(

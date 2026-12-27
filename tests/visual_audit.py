@@ -1,14 +1,15 @@
 """Comprehensive visual & interactive audit harness for Move & Copy.
 
-Uses bundle ID com.rohanpandula.MoveCopyHarness and disposable fixtures only.
-Never touches real SD cards, live Tower files, or com.rohanpandula.MoveCopy defaults.
+Uses bundle ID com.rohanpandula.MoveCopyHarness, MC_SUPPORT_DIR synthetic receipts,
+and disposable fixtures only. Never touches real SD cards, live Tower files,
+real Application Support receipts, or com.rohanpandula.MoveCopy defaults.
 """
 
-import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 here = Path(__file__).resolve().parent
@@ -97,9 +98,10 @@ harness_body = r"""
         func checkStatus(_ label: String, expectSymbol: String, expectTitle: String) {
             updateStatusItem()
             let gotTitle = item.button?.attributedTitle.string ?? ""
-            print("STATUS", label, "title=\(gotTitle.debugDescription)", "expected=\(expectTitle.debugDescription)")
-            if gotTitle != expectTitle || item.button?.image == nil {
-                fputs("STATUS_MISMATCH \(label) got=\(gotTitle.debugDescription) expected=\(expectTitle.debugDescription)\n", stderr)
+            let gotSym = self.currentStatusSymbol
+            print("STATUS", label, "sym=\(gotSym)", "title=\(gotTitle.debugDescription)", "expected=\(expectSymbol):\(expectTitle.debugDescription)")
+            if gotTitle != expectTitle || gotSym != expectSymbol || item.button?.image == nil {
+                fputs("STATUS_MISMATCH \(label) got=\(gotSym):\(gotTitle.debugDescription) expected=\(expectSymbol):\(expectTitle.debugDescription)\n", stderr)
                 exit(1)
             }
         }
@@ -132,7 +134,15 @@ harness_body = r"""
         checkStatus("transfer_paused", expectSymbol: "pause.circle.fill", expectTitle: " 73%")
         model.pauseRequested = false
         model.screen = .done
+        model.ejecting = false
+        model.ejectError = ""
         checkStatus("done", expectSymbol: "checkmark.circle.fill", expectTitle: "")
+        model.ejecting = true
+        checkStatus("done_ejecting", expectSymbol: "eject.circle.fill", expectTitle: " …")
+        model.ejecting = false
+        model.ejectError = "Failed"
+        checkStatus("done_eject_error", expectSymbol: "exclamationmark.triangle.fill", expectTitle: "")
+        model.ejectError = ""
         model.screen = .error
         checkStatus("error", expectSymbol: "exclamationmark.triangle.fill", expectTitle: "")
 
@@ -223,7 +233,25 @@ harness_body = r"""
             win.makeKeyAndOrderFront(nil)
             activeSettingsWin = win
         }
+        func openAuditHistory(prefs: Preferences) {
+            activeSettingsWin?.close()
+            let router = HistoryRouter(.history)
+            let view = HistoryView(prefs: prefs, router: router) {}
+            let win = NSWindow(contentViewController: NSHostingController(rootView: view))
+            win.title = "Recent Imports"
+            win.styleMask = [.titled, .closable, .resizable, .miniaturizable]
+            win.setContentSize(NSSize(width: 640, height: 520))
+            win.isReleasedWhenClosed = false
+            win.center()
+            win.makeKeyAndOrderFront(nil)
+            activeSettingsWin = win
+        }
 
+        // Prevent closeSettings(...) from triggering async health() requests in the offline visual harness.
+        model.onShow = { [weak self] in
+            self?.position()
+            self?.panel.makeKeyAndOrderFront(nil)
+        }
         // Start step machine
         model.devices.removeAll()
         model.capacities.removeAll()
@@ -235,7 +263,8 @@ harness_body = r"""
         emptyPrefs.scanOnConnect = false
         model.settings = true
         model.closeSettings(emptyPrefs)
-        show()
+        panel.orderFront(nil)
+        position()
 
         timer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [self] _ in
             switch step {
@@ -245,6 +274,7 @@ harness_body = r"""
                 model.closeSettings(base)
                 model.online = "media on demo-nas is reachable"
                 model.serverFreeBytes = 248_500_000_000
+                model.hasServerSpace = true
                 model.devices = [
                     dualCam.str("path"): dualCam,
                     longCard.str("path"): longCard,
@@ -258,6 +288,9 @@ harness_body = r"""
                 model.screen = .idle
                 step = 1
             case 1:
+                model.online = "media on demo-nas is reachable"
+                model.serverFreeBytes = 248_500_000_000
+                model.hasServerSpace = true
                 snapPanel("02_idle_messy_devices")
                 model.devices.removeAll()
                 model.capacities.removeAll()
@@ -357,11 +390,13 @@ harness_body = r"""
                 snapPanel("10_choose_empty_selection")
                 model.doc = ["vol": dualCam, "model": "ILCE-7RM6", "groups": messyGroups]
                 model.selected = .both
+                model.reviewing = true
                 model.screen = .choose
-                mountPanel(Panel(m: model, expanded: true, reviewing: true))
+                mountPanel(Panel(m: model, expanded: true))
                 step = 10
             case 10:
                 snapPanel("11_choose_review_expanded_files")
+                model.reviewing = false
                 var cp = base
                 cp.defaultMove = false
                 model.settings = true
@@ -487,8 +522,9 @@ harness_body = r"""
                 let sampleReceipt = FileManager.default.temporaryDirectory.appendingPathComponent("mc-audit-sample-receipt.jsonl")
                 try? "{\"complete\":true}\n".write(to: sampleReceipt, atomically: true, encoding: .utf8)
                 model.receipt = sampleReceipt.path
+                model.completedHeld = ["Slot 1/PRIVATE/M4ROOT/CLIP/C0944.MP4 (check camera XML)"]
                 model.result = [
-                    "count": 10, "new": 8, "existing": 2, "removed": 0,
+                    "count": 10, "quickVerified": 2, "new": 8, "existing": 2, "removed": 0,
                     "bytes": 4_550_000_000.0, "elapsed": 38.4, "videos": 2,
                     "folders": ["sorted/2026-12-25/raw", "sorted/2026-12-25/video", "sorted/2026-12-26/jpg"],
                 ]
@@ -496,6 +532,7 @@ harness_body = r"""
                 step = 19
             case 19:
                 snapPanel("20_done_copy_full_card")
+                model.completedHeld = []
                 model.moving = true
                 model.ejected = true
                 model.ejectError = ""
@@ -524,53 +561,41 @@ harness_body = r"""
             case 23:
                 snapPanel("24_error_disconnected")
                 panel.orderOut(nil)
-                // Now capture every Settings tab!
-                openAuditSettings(.history, prefs: base)
+                // Standalone Recent Imports window (synthetic receipts only) + streamlined 4-tab Settings!
+                openAuditHistory(prefs: base)
                 step = 24
             case 24:
-                snapWindow(activeSettingsWin!, "25_settings_history")
-                openAuditSettings(.health, prefs: base)
+                snapWindow(activeSettingsWin!, "25_window_history")
+                openAuditSettings(.general, prefs: base)
                 step = 25
             case 25:
-                snapWindow(activeSettingsWin!, "26_settings_health")
-                openAuditSettings(.general, prefs: base)
-                step = 27
-            case 27:
-                snapWindow(activeSettingsWin!, "28_settings_general")
-                openAuditSettings(.server, prefs: base)
-                step = 28
-            case 28:
-                snapWindow(activeSettingsWin!, "29_settings_server")
-                var fldPrefs = base
-                fldPrefs.library = "/mnt/user/photography/main-library-2026"
-                openAuditSettings(.folders, prefs: fldPrefs)
-                step = 29
-            case 29:
-                snapWindow(activeSettingsWin!, "30_settings_folders")
+                snapWindow(activeSettingsWin!, "26_settings_general")
+                var dstPrefs = base
+                dstPrefs.library = "/mnt/user/photography/main-library-2026"
+                openAuditSettings(.server, prefs: dstPrefs)
+                step = 26
+            case 26:
+                snapWindow(activeSettingsWin!, "27_settings_destination")
                 var drvPrefs = base
                 let fakeUUID = "12345678-1234-4321-8765-ABCDEF012345"
                 drvPrefs.excluded = [fakeUUID]
                 drvPrefs.driveNames = [fakeUUID: "Time Machine Backup 8TB"]
                 openAuditSettings(.drives, prefs: drvPrefs)
+                step = 27
+            case 27:
+                snapWindow(activeSettingsWin!, "28_settings_drives")
+                openAuditSettings(.transfers, prefs: base)
+                step = 28
+            case 28:
+                snapWindow(activeSettingsWin!, "29_settings_transfers")
+                openAuditSettings(.transfers, prefs: base, size: NSSize(width: 708, height: 495))
+                step = 29
+            case 29:
+                snapWindow(activeSettingsWin!, "30_settings_transfers_narrow")
+                openAuditSettings(.general, prefs: base, readOnly: true)
                 step = 30
             case 30:
-                snapWindow(activeSettingsWin!, "31_settings_drives")
-                openAuditSettings(.transfers, prefs: base)
-                step = 31
-            case 31:
-                snapWindow(activeSettingsWin!, "32_settings_transfers")
-                openAuditSettings(.transfers, prefs: base, size: NSSize(width: 708, height: 495))
-                step = 32
-            case 32:
-                snapWindow(activeSettingsWin!, "33_settings_transfers_narrow")
-                openAuditSettings(.general, prefs: base, readOnly: true)
-                step = 33
-            case 33:
-                snapWindow(activeSettingsWin!, "34_settings_readonly")
-                openAuditSettings(.lightroom, prefs: base)
-                step = 34
-            case 34:
-                snapWindow(activeSettingsWin!, "35_settings_lightroom")
+                snapWindow(activeSettingsWin!, "31_settings_readonly")
                 activeSettingsWin?.close()
                 print("VISUAL_AUDIT_COMPLETE")
                 exit(0)
@@ -581,7 +606,7 @@ harness_body = r"""
     }
 """
 
-swift = swift_src[: swift_src.index(cut_marker)] + harness_body + swift_src[swift_src.index("    func openSettings()") :]
+swift = swift_src[: swift_src.index(cut_marker)] + harness_body + swift_src[swift_src.index("    func openHistory(") :]
 harness_swift = here / "VisualAuditHarness.swift"
 harness_swift.write_text(swift)
 
@@ -617,7 +642,23 @@ def servercmd():
     )
     (r / "engine.py").write_text(eng_script)
     subprocess.run(["codesign", "--force", "--sign", "-", str(app)], check=True)
-    env = dict(os.environ, MC_AUDIT_OUT=str(out_dir))
-    subprocess.run([str(app / "Contents/MacOS/MoveCopy")], env=env, check=True, timeout=60)
+    # Isolate receipts in a temp MC_SUPPORT_DIR populated with synthetic data only.
+    with tempfile.TemporaryDirectory() as sup_dir:
+        rec_dir = Path(sup_dir) / "Move & Copy" / "Receipts"
+        rec_dir.mkdir(parents=True, exist_ok=True)
+        (rec_dir / "2026-12-25_215012_synth01.jsonl").write_text(
+            '{"server":"demo-nas","model":"NIKON Z 8","operation":"Move","count":42}\n'
+            '{"complete":true,"bytes":2150000000,"elapsed":18}\n'
+        )
+        (rec_dir / "2026-12-24_181500_synth02.jsonl").write_text(
+            '{"server":"backup-nas","model":"ILCE-7M4","operation":"Copy","count":18}\n'
+            '{"complete":true,"bytes":980000000,"elapsed":11}\n'
+        )
+        (rec_dir / "2026-12-23_093045_synth03.jsonl").write_text(
+            '{"server":"demo-nas","model":"RICOH GR III","operation":"Copy","count":1}\n'
+            '{"complete":false,"bytes":0,"elapsed":0}\n'
+        )
+        env = dict(os.environ, MC_AUDIT_OUT=str(out_dir), MC_SUPPORT_DIR=sup_dir)
+        subprocess.run([str(app / "Contents/MacOS/MoveCopy")], env=env, check=True, timeout=60)
 finally:
     harness_swift.unlink(missing_ok=True)

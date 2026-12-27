@@ -4,6 +4,8 @@ A macOS menu bar app that imports photos and videos from camera cards and extern
 
 [**Download Move & Copy 1.8**](https://github.com/rohanpandula/move-and-copy/releases/download/v1.8/Move-and-Copy-1.8.dmg) · [Release notes](https://github.com/rohanpandula/move-and-copy/releases/tag/v1.8) · [SHA-256](https://github.com/rohanpandula/move-and-copy/releases/download/v1.8/Move-and-Copy-1.8.dmg.sha256)
 
+*(Docs below reflect the latest `main` build, 1.10. Download link points to the latest published DMG release.)*
+
 macOS 14+ · Apple silicon and Intel · Signed and notarized · Python and ExifTool bundled
 
 ![Walkthrough of Move & Copy 1.5 with a sample card: reviewing matches, testing the server, setting folders, ignoring an SSD, and watching copy speed, verification, and card ejection.](docs/move-and-copy.gif)
@@ -73,15 +75,15 @@ For a new install, follow the [quickstart](https://github.com/rohanpandula/FTP-C
    ```
 
 2. Open the DMG, drag **Move & Copy** to **Applications**, and launch it. An SD card icon appears in the menu bar.
-3. Open **Settings → Server** and enter your SSH host and library path. Leave **Port** blank to use your SSH config.
-4. Check **Settings → Folders** if your library uses custom folder names, then click **Server → Test connection**.
+3. Open **Settings → Destination** and enter your SSH host and library path. Leave **Port** blank to use your SSH config.
+4. Expand **Customize Folder Names** if your library uses non-default folders, then click **Check Server & Folders**.
 5. Under **Settings → Drives**, ignore any connected drives you never want scanned. Click **Save**.
 
 Allow **Local Network** and **Removable Volumes** when macOS asks.
 
 ## Using Move & Copy
 
-1. **Connect a card, camera, or external drive.** Put cameras in USB mass storage mode. Multi-slot USB cameras are grouped under the camera name. Move & Copy scans automatically by default and waits for you to confirm. Idle drives show used/total space and an inline eject button for eligible camera cards, and cleared or empty cards stay ready as **Scan** instead of caching an empty review.
+1. **Connect a card, camera, or external drive.** Put cameras in USB mass storage mode. Multi-slot USB cameras are grouped under the camera name. Recognizable cameras and memory cards scan automatically by default and wait for you to confirm; general external drives appear with a **Scan** button. Idle drives show used/total space and an inline eject button for eligible camera cards, and cleared or empty cards stay ready as **Scan** instead of caching an empty review.
 2. **Review the selection.** **Both** (Photos + Videos) is selected by default; switch to **Photos** or **Videos** anytime. The panel shows server free space (and warns if space drops under 10 GB of headroom or if capture dates are in the future). Open **Review → Show files** to filter by **All**, **New**, or **On server**, check file sizes, or reveal source files in Finder. When everything already appears to match, the primary button reads **Verify & Clear** (Move) or **Verify** (Copy).
 3. **Start the transfer.** Click **Move** (the default primary button) to verify on the server and clear selected originals, or open the arrow beside it to choose **Copy · Keep originals**. You can switch the default back to Copy or lock Copy-only mode under **Settings → Transfers**.
 4. **Follow progress.** The menu bar icon shows live percentage, pause, and error states. Inside the panel, a stepper tracks **Copy → Sort → Verify → Clear** alongside consistent GB and `File X of Y` progress, remaining copy time, and a p90-scaled speed graph with **Avg** and **Peak** above it. Use **Stop** and **Hide** directly in the footer, or **Show Details** for throughput bottleneck (`Card-limited` or `Network-limited`), backup, and Lightroom status.
@@ -103,7 +105,7 @@ To grab videos first, choose **Videos → Move** (or **Copy**), then **Review ph
 | `⌘,` | Open Settings (or read-only history during a transfer) |
 | `⌘W` | Close the Settings window |
 
-Right-click the menu bar icon for quick access to connected drives, **Recent Imports**, **Library Health**, and **Settings**.
+Right-click the menu bar icon for quick access to **Show Current Import** (when active), connected drives, **Recent Imports**, and **Settings** (plus **Library Health** when linked to a compatible integration).
 
 ## How it stays fast and safe
 
@@ -120,17 +122,14 @@ Every transfer writes a JSON Lines receipt to `~/Library/Application Support/Mov
 
 ## Settings
 
-Click the gear icon or press `⌘,`. **Save** applies changes across all pages; **Cancel** or closing discards them. While a scan or transfer is running, you can still open **Recent Imports** and **Library Health** while configuration pages stay read-only.
-
-<img src="docs/folders.png" width="740" alt="Folders settings showing editable inbox, sorted library, and video folder names with a path preview.">
+Click the gear icon or press `⌘,`. **Save** applies changes across all pages; **Cancel** or closing discards them. **Recent Imports** opens in its own read-only window so you can review past transfers anytime without Cancel/Save.
 
 | Page | Controls |
 | --- | --- |
-| General | Open at login, scan at launch or on connect, default media selection, full drive vs `DCIM` and `PRIVATE`, auto-eject for eligible cards, completion sound, and revealing receipts. |
-| Server | SSH host, optional port, library path, and connection test. |
-| Folders | Photo inbox, sorted library, and video folder names with live path previews. |
-| Drives | Ignore connected drives by name or add a volume/partition UUID. Exclusions survive renames. Internal disks, disk images, and network shares are always skipped. |
-| Transfers | **Copy only**, **Default action is Move**, Move confirmation prompt, optional second-pass re-read on Move, **Fast Move for already-uploaded videos (FTP)**, **Write portable import manifest on cards**, sorter wait (1 to 120 minutes), MB/s or MiB/s, speed graph, ETA, and receipts folder. |
+| General | Open at login, automatic scanning for cameras/cards, default media selection, full drive vs `DCIM` and `PRIVATE`, auto-eject for eligible cards, completion sound, and revealing receipts. |
+| Destination | SSH host, optional port, library path, server/folder check, live destination preview, and expandable **Customize Folder Names** (plus sorter wait). |
+| Drives | Ignore connected drives by name or add a volume/partition UUID under **Add a Drive by ID…**. Exclusions survive renames. Internal disks, disk images, and network shares are always skipped. |
+| Transfers | **Copy only**, **Default action is Move**, Move confirmation prompt, second original check on Move, **Fast Move for already-uploaded videos (FTP)**, **Save import record on memory cards**, MB/s or MiB/s, speed graph, ETA, and receipts folder. |
 
 <details>
 <summary>Transfer settings screenshot</summary>
@@ -169,16 +168,9 @@ With the plug-in installed and matched to the same server and folder settings, *
 Use a clean checkout with Xcode. The build downloads and verifies the [pinned runtime packages](src/THIRD_PARTY.md) and bundles them inside the app without running the Python installer.
 
 ```sh
-zsh src/build.sh
-zsh tests/runtime.sh
+zsh tests/verify.sh --build --card
 ```
 
-The remaining suites require Python 3.11+ and FFmpeg. The GUI test uses a temporary library and the card test mounts a disposable exFAT disk image.
-
-```sh
-python3 -B tests/run.py
-python3 -B tests/gui.py
-python3 -B tests/card.py
-```
+This builds `Move & Copy.app` (failing on unexpected compiler warnings), then runs `runtime.sh`, `run.py`, `gui.py` + `visual_audit.py` (with isolated synthetic receipts via `MC_SUPPORT_DIR`), and the disposable exFAT `card.py` test in parallel.
 
 For Developer ID signing, notarization, and DMG packaging, see [release/README.md](release/README.md).

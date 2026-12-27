@@ -219,16 +219,45 @@ swift = (
                 model.unmount("/tmp/fake-settings")
                 precondition(model.settings && model.screen == .idle, "unmount while Settings open must preserve Settings session")
                 model.settings = false
-                // Zero serverFreeBytes with hasServerSpace=true must trigger outOfServerSpace.
+                // Zero serverFreeBytes with hasServerSpace=true must trigger outOfServerSpace and disable available.
                 model.serverFreeBytes = 0
                 model.hasServerSpace = true
                 model.doc = ["groups": [["kind": "photo", "day": "2026-12-25", "category": "raw", "files": [["rel": "A.ARW", "sig": [1,1,1000]]]]]]
                 model.selected = .photos
                 precondition(model.outOfServerSpace, "0 bytes free must trigger outOfServerSpace")
-                // Huge malformed numeric fields must not trap.
+                precondition(!model.available, "outOfServerSpace must disable import availability")
+                // Huge malformed numeric fields (including Double(Int.max) rounding boundary) must not trap.
                 let huge: J = ["count": NSNumber(value: 1e30)]
+                let boundary: J = ["count": NSNumber(value: Int64.max)]
                 precondition(huge.int("count") == 0, "huge double must safely clamp to 0")
+                precondition(boundary.int("count") == Int.max, "exact Int64.max must succeed without trapping")
                 precondition(alternate.hostName == "media.example", "hostName must exclude port")
+                // Real ReceiptSummary instantiation test (active vs incomplete vs complete with server).
+                let recTmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("2026-12-26_120000_testrec.jsonl")
+                let recContent = #"{"server":"Tower","model":"ILCE-7RM6","operation":"Move","count":1}"# + String(UnicodeScalar(10)) + #"{"complete":true,"bytes":1000,"elapsed":10}"# + String(UnicodeScalar(10))
+                try! recContent.write(to: recTmp, atomically: true, encoding: .utf8)
+                let summary = ReceiptSummary(recTmp)
+                precondition(summary.summaryLine.contains("Tower") && summary.summaryLine.contains("1 file"), "ReceiptSummary must include server and singular count: \\(summary.summaryLine)")
+                try? FileManager.default.removeItem(at: recTmp)
+                // Media selection persists across review reopen.
+                let cardKey = "/tmp/fake-sel"
+                model.devices[cardKey] = ["path": cardKey, "name": "Card", "card": true, "writable": true]
+                model.volume = model.devices[cardKey]!
+                model.doc = ["groups": [
+                    ["kind": "photo", "day": "2026-12-25", "category": "raw", "files": [["rel": "A.ARW", "sig": [1,1,1000]]]],
+                    ["kind": "video", "day": "2026-12-25", "category": "video", "files": [["rel": "B.MP4", "sig": [1,2,2000]]]],
+                ]]
+                model.screen = .choose
+                model.selected = .videos
+                model.receive(["event": "scan", "doc": model.doc])
+                model.selected = .videos
+                model.review(model.devices[cardKey]!)
+                precondition(model.selected == .videos, "explicit selection must survive reopening cached review")
+                // stopTransfer sets stoppedByUser and shows error with recovery text.
+                model.screen = .transfer
+                model.committing = false
+                model.stopTransfer()
+                precondition(model.screen == .error && model.stoppedByUser && model.detail.contains("Originals were kept"), "stopTransfer must report explicit stopped state")
                 print("Copy, reopen, move videos, review photos, move photos and unmount passed")
                 exit(0)
             default: break
@@ -237,7 +266,7 @@ swift = (
         }
     }
 """
-    + swift[swift.index("    func openSettings()") :]
+    + swift[swift.index("    func openHistory(") :]
 )
 (here / "Harness.swift").write_text(swift)
 subprocess.run(
@@ -278,6 +307,10 @@ def logpath():return Path({str(t.base)!r})/uuid.uuid4().hex
     )
     (r / "engine.py").write_text(script)
     subprocess.run(["codesign", "--force", "--sign", "-", str(app)], check=True)
-    subprocess.run([str(app / "Contents/MacOS/MoveCopy")], cwd=here, check=True, timeout=20)
+    import os, tempfile
+
+    with tempfile.TemporaryDirectory() as sup_dir:
+        env = dict(os.environ, MC_SUPPORT_DIR=sup_dir)
+        subprocess.run([str(app / "Contents/MacOS/MoveCopy")], cwd=here, env=env, check=True, timeout=20)
 finally:
     t.doCleanups()

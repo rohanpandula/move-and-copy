@@ -4,6 +4,7 @@ import concurrent.futures
 import contextlib
 import ctypes
 import datetime
+import errno
 import fcntl
 import hashlib
 import json
@@ -37,6 +38,8 @@ _QUICK_CACHE = {}
 _PENDING = {}
 _DB = None
 _DB_FAILED = False
+_LOCK_FD = None
+_LOCK_FILE = ".move-copy.lock"
 
 
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
@@ -133,6 +136,9 @@ def _get_db():
                             return None
                 conn = sqlite3.connect(db_path, timeout=0.25, check_same_thread=False, isolation_level=None)
                 conn.execute("PRAGMA busy_timeout=250")
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("BEGIN IMMEDIATE")
                 ver = conn.execute("PRAGMA user_version").fetchone()[0]
                 if ver not in (0, CACHE_SCHEMA):
                     raise sqlite3.DatabaseError("schema mismatch")
@@ -145,9 +151,6 @@ def _get_db():
                 qc = conn.execute("PRAGMA quick_check").fetchone()
                 if not qc or qc[0] != "ok":
                     raise sqlite3.DatabaseError("corrupt cache")
-                conn.execute("PRAGMA journal_mode=WAL")
-                conn.execute("PRAGMA synchronous=NORMAL")
-                conn.execute("BEGIN IMMEDIATE")
                 conn.execute(
                     """CREATE TABLE IF NOT EXISTS hashes (
                         path BLOB PRIMARY KEY,
@@ -400,18 +403,33 @@ def folder(path, make=False, base="."):
 
 @contextlib.contextmanager
 def _open_sorted_file(parent, name):
-    target_base = "."
+    def _open_on(base):
+        dir_fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            dev = os.fstat(dir_fd).st_dev
+            for part in parent.split("/"):
+                leaf(part)
+                sub = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+                os.close(dir_fd)
+                dir_fd = sub
+                require(os.fstat(dir_fd).st_dev == dev, "Nested mount in library")
+            s = fingerprint(os.stat(name, dir_fd=dir_fd, follow_symlinks=False))
+            return dir_fd, s
+        except Exception:
+            os.close(dir_fd)
+            raise
+
     try:
-        with folder(parent, base=".") as fd:
-            fingerprint(os.stat(name, dir_fd=fd, follow_symlinks=False))
+        fd, s = _open_on(".")
     except FileNotFoundError:
         cold = _cold_root()
         if not cold or not (parent == SORTED or parent.startswith(SORTED + "/")):
             raise
-        target_base = cold
-    with folder(parent, base=target_base) as fd:
-        s = fingerprint(os.stat(name, dir_fd=fd, follow_symlinks=False))
+        fd, s = _open_on(cold)
+    try:
         yield fd, s
+    finally:
+        os.close(fd)
 
 
 def checkpath(p):
@@ -453,6 +471,92 @@ def quick_check(p, commit=True):
         )
         _cache_put(p, key, quick=digest, commit=commit)
         return [digest, s]
+
+
+def _rolling_quick_and_full(f, size):
+    """Single-pass full SHA-256 + quick fingerprint matching quick_digest_file(f, size)."""
+    full = hashlib.sha256()
+    quick = hashlib.sha256(str(size).encode("ascii") + b":")
+    if size <= QUICK_CHUNK * 3:
+        pos = 0
+        while True:
+            chunk = f.read(CHUNK)
+            if not chunk:
+                break
+            full.update(chunk)
+            quick.update(chunk)
+            pos += len(chunk)
+        require(pos == size, "Short read during fingerprint")
+        return full.hexdigest(), quick.hexdigest()
+    mid = (size - QUICK_CHUNK) // 2
+    end_start = size - QUICK_CHUNK
+    regions = [(0, QUICK_CHUNK), (mid, mid + QUICK_CHUNK), (end_start, size)]
+    captured = [bytearray(), bytearray(), bytearray()]
+    pos = 0
+    while True:
+        chunk = f.read(CHUNK)
+        if not chunk:
+            break
+        cend = pos + len(chunk)
+        full.update(chunk)
+        for ri, (rs, re_) in enumerate(regions):
+            lo = max(pos, rs)
+            hi = min(cend, re_)
+            if lo < hi:
+                captured[ri].extend(chunk[lo - pos : hi - pos])
+        pos = cend
+    require(pos == size, "Short read during fingerprint")
+    for part in captured:
+        require(len(part) == QUICK_CHUNK, "Short read during fingerprint")
+        quick.update(part)
+    return full.hexdigest(), quick.hexdigest()
+
+
+def check_with_quick(p, sync=True, commit=True):
+    """Uncached single-pass authoritative SHA-256 + quick digest from the exact same read."""
+    parent, name = checkpath(p)
+    with _open_sorted_file(parent, name) as (fd, s):
+        key = tuple(s)
+        with os.fdopen(
+            os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb"
+        ) as f:
+            require(fingerprint(os.fstat(f.fileno())) == s, "Library file changed")
+            sha_digest, quick_digest = _rolling_quick_and_full(f, s[2])
+            require(fingerprint(os.fstat(f.fileno())) == s, "Library file changed")
+            if sync and sys.platform.startswith("linux"):
+                os.fsync(f.fileno())
+                os.fsync(fd)
+        require(
+            fingerprint(os.stat(name, dir_fd=fd, follow_symlinks=False)) == s, "Library file changed"
+        )
+        _cache_put(p, key, quick=quick_digest, sha256=sha_digest, commit=commit)
+        return [sha_digest, s, quick_digest]
+
+
+def hash_quick_many(paths, sync=True):
+    unique = list(dict.fromkeys(paths))
+    if not unique:
+        return {}
+
+    def one(p):
+        try:
+            return p, check_with_quick(p, sync, commit=False)
+        except (FileNotFoundError, ValueError, OSError):
+            if sync:
+                raise
+            return p, None
+
+    if len(unique) == 1:
+        p, val = one(unique[0])
+        _cache_commit()
+        return {p: val} if val is not None else {}
+    out = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(HASH_WORKERS, len(unique))) as pool:
+        for p, val in pool.map(one, unique):
+            if val is not None:
+                out[p] = val
+    _cache_commit()
+    return out
 
 
 def check(p, read=True, sync=True, commit=True):
@@ -708,13 +812,31 @@ def send(obj):
     print(json.dumps(obj, ensure_ascii=True), flush=True)
 
 
-def store(p, size, stamp, stream):
+def _verify_primary_lock(token):
+    require(isinstance(token, str) and bool(_HEX64.match(token) or re.fullmatch(r"[0-9a-f]{32}", token)), "Invalid lock token")
+    fd = os.open(_LOCK_FILE, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raw = os.read(fd, 128).decode("ascii", "ignore").strip()
+            require(raw == token, "Primary library lock lost")
+            return
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        raise ValueError("Primary library lock lost")
+    finally:
+        os.close(fd)
+
+
+def store(p, size, stamp, stream, lock_token=None):
     parent, name = p.rsplit("/", 1)
     leaf(name)
     if parent != INBOX:
         require(re.fullmatch(re.escape(SORTED) + r"/\d{4}-\d\d-\d\d/" + re.escape(CLIPS), parent), "Invalid video destination")
         datetime.date.fromisoformat(parent.split("/")[1])
     require(0 < size < 2**50, "Invalid media length")
+    if lock_token is not None:
+        _verify_primary_lock(lock_token)
     with folder(parent, parent != INBOX) as fd:
         tmp = ".tmp.move-copy-" + uuid.uuid4().hex + ".part"
         with os.fdopen(
@@ -742,6 +864,8 @@ def store(p, size, stamp, stream):
                     fingerprint(os.stat(tmp, dir_fd=fd, follow_symlinks=False)) == s,
                     "Staging file changed",
                 )
+                if lock_token is not None:
+                    _verify_primary_lock(lock_token)
                 publish(fd, tmp, name)
                 os.fsync(fd)
                 if p.startswith(SORTED + "/"):
@@ -763,6 +887,7 @@ def store(p, size, stamp, stream):
 
 
 def serve():
+    global _LOCK_FD
     os.umask(0o002)
     stream = sys.stdin.buffer
     try:
@@ -777,6 +902,8 @@ def serve():
                     ans = check(args[0], True, args[1] if len(args) > 1 else True)
                 elif op == "hash_many":
                     ans = hash_many(args[0], args[1] if len(args) > 1 else False)
+                elif op == "hash_quick_many":
+                    ans = hash_quick_many(args[0], args[1] if len(args) > 1 else True)
                 elif op == "quick":
                     ans = quick_check(args[0])
                 elif op == "quick_many":
@@ -802,11 +929,41 @@ def serve():
                     if not ans and parent.startswith(SORTED + "/"):
                         ans = name.casefold() in listdir(parent)
                 elif op == "store":
-                    ans = store(*args, stream)
+                    ans = store(args[0], args[1], args[2], stream, args[3] if len(args) > 3 else None)
                 elif op == "lock":
-                    lock = os.open(".", os.O_DIRECTORY | os.O_RDONLY)
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    ans = True
+                    if _LOCK_FD is not None:
+                        try:
+                            os.close(_LOCK_FD)
+                        except OSError:
+                            pass
+                        _LOCK_FD = None
+                    try:
+                        lock = os.open(_LOCK_FILE, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+                    except OSError as exc:
+                        if exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+                            raise
+                        # Fall back to locking the library directory itself when root is read-only.
+                        lock = os.open(".", os.O_DIRECTORY | os.O_RDONLY)
+                        try:
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except Exception:
+                            os.close(lock)
+                            raise
+                        _LOCK_FD = lock
+                        ans = True
+                    else:
+                        try:
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            token = uuid.uuid4().hex
+                            os.ftruncate(lock, 0)
+                            os.lseek(lock, 0, os.SEEK_SET)
+                            os.write(lock, (token + "\n").encode("ascii"))
+                            os.fsync(lock)
+                        except Exception:
+                            os.close(lock)
+                            raise
+                        _LOCK_FD = lock
+                        ans = token
                 elif op == "ping":
                     with folder(INBOX), folder(SORTED):
                         pass
@@ -818,6 +975,12 @@ def serve():
                 send({"error": str(e) or type(e).__name__})
                 return
     finally:
+        if _LOCK_FD is not None:
+            try:
+                os.close(_LOCK_FD)
+            except OSError:
+                pass
+            _LOCK_FD = None
         _cache_commit()
         with _DB_LOCK:
             if _DB is not None:

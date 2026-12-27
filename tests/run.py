@@ -1381,8 +1381,10 @@ class Tests(unittest.TestCase):
                     "vol": self.v["uuid"],
                     "entries": {
                         "DCIM/photo.jpg": {
+                            "ino": st.st_ino,
                             "size": st.st_size,
                             "mtime_ns": st.st_mtime_ns,
+                            "ctime_ns": st.st_ctime_ns,
                             "quick": q,
                             "sha256": sha,
                             "dest": "sorted/2026-12-06/jpg/photo.jpg",
@@ -1394,7 +1396,10 @@ class Tests(unittest.TestCase):
         )
         with patch.object(e, "HOST", "root@tower"), patch.object(e, "PORT", ""):
             idx = e._load_card_manifests([self.v])
-            self.assertEqual(idx.get((self.v["uuid"], "DCIM/photo.jpg", st.st_size, st.st_mtime_ns, q)), sha)
+            self.assertEqual(
+                idx.get((self.v["uuid"], "DCIM/photo.jpg", st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, q)),
+                sha,
+            )
 
     def test_pause_emits_file_counts_and_removing_emits_count(self):
         meter = e.Meter(100, "Copying")
@@ -1435,16 +1440,15 @@ class Tests(unittest.TestCase):
 
         class SwappingServer(e.Server):
             def call(self, *args):
-                res = super().call(*args)
-                if args and args[0] == "quick_many":
-                    # Replace remote clip with equal-sized different content (new inode) before hash_many.
+                if args and args[0] == "hash_quick_many":
+                    # Replace remote clip with equal-sized different content right before authoritative read.
                     dst = outer.vid / outer.clip.name
                     data = bytearray(dst.read_bytes())
                     data[0] ^= 0xFF
                     tmp = outer.vid / "swapped.tmp"
                     tmp.write_bytes(bytes(data))
                     os.replace(tmp, dst)
-                return res
+                return super().call(*args)
 
         with patch.object(e.Path, "home", return_value=empty_home), patch.dict(os.environ, MC_FAST_VIDEO_MOVE="1"):
             doc = e.scan(self.v)
@@ -1517,11 +1521,28 @@ class Tests(unittest.TestCase):
         stage_dir = self.vol / "MC-Recovery-test"
         stage_dir.mkdir()
         (stage_dir / ".DS_Store").write_bytes(b"meta")
-        (stage_dir / "keep.jpg").write_bytes(b"precious")
+        (stage_dir / "._junk").write_bytes(b"meta")
+        (stage_dir / ".private.ARW").write_bytes(b"secret")
         pfd = os.open(self.vol, os.O_RDONLY | os.O_DIRECTORY)
         sfd = os.open(stage_dir, os.O_RDONLY | os.O_DIRECTORY)
-        e._close_stage(pfd, "MC-Recovery-test", sfd)
+        real_listdir = e.os.listdir
+        calls = [0]
+
+        def racing_listdir(fd):
+            calls[0] += 1
+            if calls[0] == 1:
+                return [".DS_Store", "._junk", ".private.ARW"]
+            if calls[0] == 2:
+                # Simulate a visible file arriving between first and second listdir!
+                (stage_dir / "keep.jpg").write_bytes(b"precious")
+            return real_listdir(fd)
+
+        with patch.object(e.os, "listdir", side_effect=racing_listdir):
+            e._close_stage(pfd, "MC-Recovery-test", sfd)
         self.assertTrue((stage_dir / "keep.jpg").exists())
+        self.assertTrue((stage_dir / ".private.ARW").exists())
+        self.assertFalse((stage_dir / ".DS_Store").exists())
+        self.assertFalse((stage_dir / "._junk").exists())
 
     def test_unassigned_media_held_for_review(self):
         (self.vol / "DCIM/orphan.xmp").write_text("<x:xmpmeta/>")
@@ -1547,6 +1568,7 @@ class Tests(unittest.TestCase):
             patch.object(e.sys, "argv", ["worker", "eject"]),
             patch.object(e.sys.stdin, "readline", return_value=json.dumps(self.v)),
             patch.object(e, "_usb_storage_map", return_value=fake_map),
+            patch.object(e, "_sibling_mounted_volumes", return_value=[]),
             patch.object(e.subprocess, "run", side_effect=fake_run),
         ):
             with self.assertRaisesRegex(e.Problem, "Couldn’t eject all slots"):
@@ -1569,10 +1591,237 @@ class Tests(unittest.TestCase):
     def test_zero_quicktime_date_falls_back_to_media_create_date(self):
         meta = {
             "QuickTime:CreateDate": "0000:00:00 00:00:00",
-            "QuickTime:MediaCreateDate": "2026:12:20 14:00:00",
+            "QuickTime:MediaCreateDate": "2026:12:20 01:15:00",
             "QuickTime:TimeZone": "-08:00",
         }
-        self.assertEqual(e.date_for(meta, "video"), "2026-12-20")
+        self.assertEqual(e.date_for(meta, "video"), "2026-12-19")
+
+    def test_fast_video_move_verifies_large_mismatched_sidecar(self):
+        pad_len = 512 * 1024
+        free_atom = pad_len.to_bytes(4, "big") + b"free" + (b"\x00" * (pad_len - 8))
+        self.clip.write_bytes(self.clip.read_bytes() + free_atom)
+        xmp = self.clip.with_suffix(".xmp")
+        xmp_data = bytearray(b"X" * (512 * 1024))
+        xmp.write_bytes(bytes(xmp_data))
+        self.vid.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(self.clip, self.vid / self.clip.name)
+        shutil.copy2(self.xml, self.vid / self.xml.name)
+        shutil.copy2(self.thumb, self.vid / self.thumb.name)
+        shutil.copy2(xmp, self.vid / xmp.name)
+        # Flip a byte outside the 3 quick-hash regions on the camera's large XMP sidecar.
+        xmp_data[100_000] ^= 0x7F
+        xmp.write_bytes(bytes(xmp_data))
+        empty_home = self.base / "fv_sidecar_home"
+        empty_home.mkdir()
+        e._RECEIPT_CACHE.clear()
+        with patch.object(e.Path, "home", return_value=empty_home), patch.dict(os.environ, MC_FAST_VIDEO_MOVE="1"):
+            doc = e.scan(self.v)
+            with self.assertRaises(e.Problem), self.sorter() as s:
+                e.transfer(doc, "video", True, s, self.base / "fv_sidecar.jsonl", lambda: None, timeout=0)
+        self.assertTrue(self.clip.exists())
+        self.assertTrue(xmp.exists())
+
+    def test_fast_video_move_rejects_stale_server_quick_cache(self):
+        import library
+
+        pad_len = 512 * 1024
+        free_atom = pad_len.to_bytes(4, "big") + b"free" + (b"\x00" * (pad_len - 8))
+        orig_clip = self.clip.read_bytes() + free_atom
+        self.clip.write_bytes(orig_clip)
+        self.vid.mkdir(parents=True, exist_ok=True)
+        dst = self.vid / self.clip.name
+        dst.write_bytes(orig_clip)
+        shutil.copy2(self.xml, self.vid / self.xml.name)
+        shutil.copy2(self.thumb, self.vid / self.thumb.name)
+        rel_dst = f"sorted/2026-12-06/video/{self.clip.name}"
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(self.remote)
+            good_quick, good_sig = library.quick_check(rel_dst)
+            # Mutate the server file's first byte and restore exact size/mtime to test uncached read path.
+            mutated = bytearray(orig_clip)
+            mutated[0] ^= 0xAA
+            dst.write_bytes(bytes(mutated))
+            # Seed cache under the NEW stat signature with the OLD good quick digest (simulating stale cache).
+            new_sig = tuple(library.fingerprint(dst.stat()))
+            library._QUICK_CACHE[rel_dst] = (new_sig, good_quick)
+            sha, sig_out, fresh_quick = library.check_with_quick(rel_dst, sync=False, commit=False)
+            self.assertNotEqual(fresh_quick, good_quick)
+            self.assertEqual(sig_out, list(new_sig))
+        finally:
+            os.chdir(old_cwd)
+            library._QUICK_CACHE.pop(rel_dst, None)
+
+    def test_same_card_replaced_original_rejects_stale_receipt(self):
+        receipt_dir = self.base / "Library/Application Support/Move & Copy/Receipts"
+        receipt_dir.mkdir(parents=True, exist_ok=True)
+        big_a = bytearray(self.photo.read_bytes() + b"\x00" * (300 * 1024))
+        self.photo.write_bytes(bytes(big_a))
+        orig_st = self.photo.stat()
+        with patch.object(e.Path, "home", return_value=self.base):
+            rec_a = receipt_dir / "2026-12-26_000000_samecard.jsonl"
+            with self.sorter() as s:
+                e.transfer(e.scan(self.v), "photo", False, s, rec_a, lambda: None, timeout=0)
+            # Replace at exact same path with new inode, preserving size & mtime_ns, flipping middle byte.
+            big_b = bytearray(big_a)
+            big_b[100_000] ^= 0x33
+            tmp = self.photo.with_name("replace.tmp")
+            tmp.write_bytes(bytes(big_b))
+            os.utime(tmp, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+            os.replace(tmp, self.photo)
+            self.assertNotEqual(self.photo.stat().st_ino, orig_st.st_ino)
+            e._RECEIPT_CACHE.clear()
+            with self.assertRaises(e.Problem), self.sorter() as s:
+                e.transfer(e.scan(self.v), "photo", True, s, self.base / "samecard_move.jsonl", lambda: None, timeout=0)
+        self.assertTrue(self.photo.exists())
+
+    def test_sibling_eject_usb_discovery_failure_raises(self):
+        self.v.update(card=True, node="disk8s1", usb_group="usb:054c:0fc9:TEST:1001")
+        with (
+            patch.object(e.sys, "argv", ["worker", "eject"]),
+            patch.object(e.sys.stdin, "readline", return_value=json.dumps(self.v)),
+            patch.object(e, "_usb_storage_map", side_effect=RuntimeError("ioreg timeout")),
+            patch.object(e.subprocess, "run", return_value=subprocess.CompletedProcess(["diskutil"], 0)),
+        ):
+            with self.assertRaisesRegex(e.Problem, "Couldn’t confirm all slots"):
+                e.main()
+
+    def test_sibling_eject_blocks_unreviewed_mounted_card(self):
+        self.v.update(card=True, node="disk8s1", usb_group="usb:054c:0fc9:TEST:1001")
+        fake_map = {"disk8s1": {"usb_id": "usb:054c:0fc9:TEST:1001", "whole_disks": ["disk8", "disk9"]}}
+        with (
+            patch.object(e.sys, "argv", ["worker", "eject"]),
+            patch.object(e.sys.stdin, "readline", return_value=json.dumps(self.v)),
+            patch.object(e, "_usb_storage_map", return_value=fake_map),
+            patch.object(e, "_sibling_mounted_volumes", return_value=[("/Volumes/SLOT2", "SLOT2")]),
+            patch.object(e.subprocess, "run", return_value=subprocess.CompletedProcess(["diskutil"], 0)),
+        ):
+            with self.assertRaisesRegex(e.Problem, "Another card on this camera"):
+                e.main()
+
+    def test_sibling_eject_unreadable_sibling_raises(self):
+        self.v.update(card=True, node="disk8s1", usb_group="usb:054c:0fc9:TEST:1001")
+        fake_map = {"disk8s1": {"usb_id": "usb:054c:0fc9:TEST:1001", "whole_disks": ["disk8", "disk9"]}}
+        with (
+            patch.object(e.sys, "argv", ["worker", "eject"]),
+            patch.object(e.sys.stdin, "readline", return_value=json.dumps(self.v)),
+            patch.object(e, "_usb_storage_map", return_value=fake_map),
+            patch.object(e, "_sibling_mounted_volumes", return_value=None),
+            patch.object(e.subprocess, "run", return_value=subprocess.CompletedProcess(["diskutil"], 0)),
+        ):
+            with self.assertRaisesRegex(e.Problem, "Couldn’t verify other slots"):
+                e.main()
+
+    def test_lock_falls_back_on_readonly_library_root(self):
+        import errno as _errno
+        import io
+        import library
+
+        real_open = library.os.open
+
+        def ro_open(path, flags, *args, **kw):
+            if path == library._LOCK_FILE:
+                raise OSError(_errno.EROFS, "Read-only file system")
+            return real_open(path, flags, *args, **kw)
+
+        sent = []
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(self.remote)
+            with (
+                patch.object(library.os, "open", side_effect=ro_open),
+                patch.object(library, "send", side_effect=sent.append),
+                patch.object(library.sys, "stdin", type("S", (), {"buffer": io.BytesIO(b'["lock"]\n')})()),
+            ):
+                library.serve()
+            self.assertEqual(sent, [True])
+        finally:
+            os.chdir(old_cwd)
+
+    def test_manifest_error_after_copy_does_not_fail_transfer(self):
+        # _write_manifest_atomic must swallow OSError even when opening slot root fails.
+        missing = self.base / "vanished-card"
+        e._write_manifest_atomic(str(missing), {"version": 1})
+
+    def test_ssd_manifest_ignored_on_load(self):
+        mp = self.vol / e._CARD_MANIFEST_NAME
+        st = self.photo.stat()
+        q = e.quickread(self.v, {"rel": "DCIM/photo.jpg", "sig": e.stamp(st)})
+        sha = "a" * 64
+        mp.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "server": e.server_name(),
+                    "library": e.REMOTE,
+                    "sorted": e.SORTED,
+                    "vol": self.v["uuid"],
+                    "entries": {
+                        "DCIM/photo.jpg": {
+                            "ino": st.st_ino,
+                            "size": st.st_size,
+                            "mtime_ns": st.st_mtime_ns,
+                            "ctime_ns": st.st_ctime_ns,
+                            "quick": q,
+                            "sha256": sha,
+                        }
+                    },
+                }
+            )
+        )
+        ssd = dict(self.v, card=False)
+        self.assertEqual(e._load_card_manifests([ssd]), {})
+
+    def test_prune_ignores_foreign_manifest(self):
+        mp = self.vol / e._CARD_MANIFEST_NAME
+        payload = json.dumps({"version": 9, "server": "other", "library": "/other", "sorted": "s", "vol": self.v["uuid"], "entries": {}})
+        mp.write_text(payload)
+        e._prune_card_manifests(self.v, [{"rel": "DCIM/photo.jpg", "slot": 0}])
+        self.assertTrue(mp.exists())
+        self.assertEqual(mp.read_text(), payload)
+
+    def test_recovery_dir_reported_in_held(self):
+        rec = self.vol / "DCIM" / "MC-Recovery-deadbeef"
+        rec.mkdir(parents=True)
+        _, _, held = e.media_entries(self.v)
+        self.assertTrue(any("MC-Recovery-deadbeef" in h for h in held))
+
+    def test_truncated_exif_only_jpeg_held(self):
+        tiny = self.vol / "DCIM" / "tiny.jpg"
+        # Valid EXIF header inside tiny JPEG without image scan data or EOI marker.
+        exif = b"Exif\x00\x00II*\x00\x08\x00\x00\x00\x01\x00\x04\x90\x02\x00\x14\x00\x00\x00\x1a\x00\x00\x00\x00\x00\x00\x002026:12:20 10:00:00\x00"
+        seg = b"\xff\xe1" + (len(exif) + 2).to_bytes(2, "big") + exif
+        tiny.write_bytes(b"\xff\xd8" + seg)
+        self.assertIsNone(e.fast_photo_meta(tiny))
+        doc = e.inventory(self.v)
+        self.assertTrue(any("tiny.jpg" in item for item in doc["held"]))
+
+    def test_lightroom_handoff_rejects_swapped_server_file(self):
+        self.preexisting()
+        empty_home = self.base / "lr_swap_home"
+        empty_home.mkdir()
+        e._RECEIPT_CACHE.clear()
+        outer = self
+
+        class SwappingLRServer(e.Server):
+            def call(self, *args):
+                if args and args[0] == "hash_many" and args[2] is False:
+                    # Swap the server photo right before Lightroom handoff reads its hash.
+                    dst = outer.jpg / "renamed.jpg"
+                    data = bytearray(dst.read_bytes())
+                    data[0] ^= 0xFF
+                    tmp = outer.jpg / "lrswap.tmp"
+                    tmp.write_bytes(bytes(data))
+                    os.replace(tmp, dst)
+                return super().call(*args)
+
+        with patch.object(e.Path, "home", return_value=empty_home), patch.dict(os.environ, MC_PREPARE="1"):
+            doc = e.scan(self.v)
+            with SwappingLRServer() as s:
+                res = e.transfer(doc, "photo", False, s, self.base / "lrswap.jsonl", lambda: None, timeout=0)
+            self.assertTrue(res.get("lightroomError"))
+            req_dir = empty_home / "Library/Application Support/Move & Copy/Lightroom/requests"
+            self.assertFalse(req_dir.exists() and list(req_dir.glob("*.json")))
 
 
 if __name__ == "__main__":

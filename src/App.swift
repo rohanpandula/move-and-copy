@@ -48,8 +48,11 @@ final class SizingHostingView<Content: View>: NSHostingView<Content> {
         }
     }
     var settingsWindow: NSWindow?
+    var historyWindow: NSWindow?
     private var settingsRouter = SettingsRouter()
+    private var historyRouter = HistoryRouter()
     private var settingsReadOnly = false
+    private(set) var currentStatusSymbol = "sdcard"
     private var saved: Preferences?
     private var keyMonitor: Any?
     private var layoutScheduled = false
@@ -96,6 +99,7 @@ final class SizingHostingView<Content: View>: NSHostingView<Content> {
         model.onShow = { [weak self] in self?.show() }
         model.onHide = { [weak self] in self?.panel.orderOut(nil) }
         model.onSettings = { [weak self] in self?.openSettings() }
+        model.onHistory = { [weak self] tab in self?.openHistory(tab) }
         model.onMenuUpdate = { [weak self] in self?.updateStatusItem() }
         host.onSizeChange = { [weak self] in
             guard let self, !self.positioning, self.panel.isVisible, !self.layoutScheduled else { return }
@@ -118,14 +122,15 @@ final class SizingHostingView<Content: View>: NSHostingView<Content> {
             guard let self else { return event }
             let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
             if mods.isEmpty && self.panel.isVisible && self.settingsWindow == nil
-                && self.panel.attachedSheet == nil
+                && self.historyWindow == nil && self.panel.attachedSheet == nil
+                && (event.window == nil || event.window === self.panel)
             {
                 if event.keyCode == 53 {
                     self.panel.orderOut(nil)
                     return nil
                 }
                 if (event.keyCode == 36 || event.keyCode == 76) && self.model.screen == .choose
-                    && self.model.available
+                    && self.model.available && !self.model.reviewing
                 {
                     let wantMove = self.model.prefs.defaultMove && !self.model.prefs.copyOnly
                         && self.model.volume.flag("writable")
@@ -160,11 +165,15 @@ final class SizingHostingView<Content: View>: NSHostingView<Content> {
                 self.model.scan(self.model.volume)
                 return nil
             }
-            if let window = self.settingsWindow {
-                if key == "w" {
-                    window.performClose(nil)
-                    return nil
-                }
+            if let window = self.settingsWindow, key == "w" {
+                window.performClose(nil)
+                return nil
+            }
+            if let window = self.historyWindow, key == "w" {
+                window.performClose(nil)
+                return nil
+            }
+            if self.settingsWindow != nil {
                 if let selector = [
                     "a": #selector(NSText.selectAll(_:)), "c": #selector(NSText.copy(_:)),
                     "v": #selector(NSText.paste(_:)), "x": #selector(NSText.cut(_:)),
@@ -211,16 +220,42 @@ final class SizingHostingView<Content: View>: NSHostingView<Content> {
         libraryTimer?.tolerance = 30
         if CommandLine.arguments.contains("--show") { show() }
     }
+    func openHistory(_ tab: HistoryTab = .history) {
+        let effective: HistoryTab = model.linked ? tab : .history
+        historyRouter.tab = effective
+        if let window = historyWindow {
+            window.title = model.linked ? "Activity" : "Recent Imports"
+            NSApp.activate()
+            window.makeKeyAndOrderFront(nil)
+            return
+        }
+        panel.orderOut(nil)
+        let view = HistoryView(
+            prefs: model.prefs,
+            router: historyRouter,
+            activeReceipt: model.screen == .transfer ? model.receipt : ""
+        ) { [weak self] in
+            self?.historyWindow?.close()
+        }
+        let window = NSWindow(contentViewController: NSHostingController(rootView: view))
+        window.title = model.linked ? "Activity" : "Recent Imports"
+        window.styleMask = [.titled, .closable, .resizable, .miniaturizable]
+        window.setContentSize(
+            NSSize(width: 640, height: min(560, (NSScreen.main?.visibleFrame.height ?? 700) - 80)))
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        window.center()
+        historyWindow = window
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+    }
     func openSettings() {
         let readOnly = model.busy
         let requested = model.settingsPage
         model.settingsPage = nil
         if let window = settingsWindow {
             if let requested {
-                let allowed: Set<SettingsPage> = [.history, .health]
-                if !settingsReadOnly || allowed.contains(requested) {
-                    settingsRouter.page = requested
-                }
+                settingsRouter.page = requested
             }
             NSApp.activate()
             window.makeKeyAndOrderFront(nil)
@@ -229,16 +264,17 @@ final class SizingHostingView<Content: View>: NSHostingView<Content> {
         panel.orderOut(nil)
         settingsReadOnly = readOnly
         if !readOnly { model.settings = true }
-        let page: SettingsPage
-        if readOnly {
-            let allowed: Set<SettingsPage> = [.history, .health]
-            page = (requested != nil && allowed.contains(requested!)) ? requested! : .history
-        } else {
-            page = requested ?? (model.configured ? .general : .server)
-        }
+        let page = requested ?? (model.configured ? .general : .server)
+        let reason =
+            model.screen == .scan
+            ? "a scan is in progress"
+            : (model.ejecting || !model.ejectingDevices.isEmpty)
+                ? "a device is ejecting"
+                : "a transfer is in progress"
         settingsRouter.page = page
-        let view = SettingsView(draft: model.prefs, router: settingsRouter, readOnly: readOnly) {
-            [weak self] next in
+        let view = SettingsView(
+            draft: model.prefs, router: settingsRouter, readOnly: readOnly, lockReason: reason
+        ) { [weak self] next in
             self?.saved = next
             self?.settingsWindow?.close()
         }
@@ -255,6 +291,10 @@ final class SizingHostingView<Content: View>: NSHostingView<Content> {
         window.makeKeyAndOrderFront(nil)
     }
     func windowWillClose(_ notification: Notification) {
+        if notification.object as? NSWindow === historyWindow {
+            historyWindow = nil
+            return
+        }
         guard notification.object as? NSWindow === settingsWindow else { return }
         settingsWindow = nil
         let wasReadOnly = settingsReadOnly
@@ -270,26 +310,56 @@ final class SizingHostingView<Content: View>: NSHostingView<Content> {
         guard let button = item?.button else { return }
         let symbol: String
         var label = ""
+        var tip = "Move & Copy"
         switch model.screen {
         case .idle:
             symbol = model.devices.isEmpty ? "sdcard" : "sdcard.fill"
         case .choose:
             symbol = "sdcard.fill"
+            tip = "Move & Copy — Ready to review"
         case .scan:
             symbol = "sdcard"
             let pct = Int(round(min(1, max(0, model.status.num("fraction"))) * 100))
             label = pct > 0 ? " \(pct)%" : " …"
+            tip = pct > 0 ? "Move & Copy — Scanning \(pct)%" : "Move & Copy — Scanning…"
         case .transfer:
-            let paused = model.pauseRequested || model.status.str("phase") == "Paused"
+            let phase = model.status.str("phase")
+            let paused = model.pauseRequested || phase == "Paused"
             symbol = paused ? "pause.circle.fill" : "arrow.up.circle.fill"
             let pct = Int(round(min(1, max(0, model.status.num("fraction"))) * 100))
             label = pct > 0 ? " \(pct)%" : " …"
+            let stageWord: String =
+                paused
+                ? "Paused"
+                : phase.hasPrefix("Waiting for photo sorting")
+                    ? "Sorting"
+                    : phase.hasPrefix("Verifying")
+                        ? "Verifying"
+                        : phase == "Rechecking originals"
+                            ? "Rechecking"
+                            : phase.hasPrefix("Removing")
+                                ? "Removing originals"
+                                : "Copying"
+            tip = pct > 0 ? "Move & Copy — \(stageWord) \(pct)%" : "Move & Copy — \(stageWord)…"
         case .done:
-            symbol = "checkmark.circle.fill"
+            if model.ejecting {
+                symbol = "eject.circle.fill"
+                label = " …"
+                tip = "Move & Copy — Ejecting…"
+            } else if !model.ejectError.isEmpty {
+                symbol = "exclamationmark.triangle.fill"
+                tip = "Move & Copy — Eject failed"
+            } else {
+                symbol = "checkmark.circle.fill"
+                tip = model.ejected ? "Move & Copy — Safe to disconnect" : "Move & Copy — Import complete"
+            }
         case .error:
             symbol = "exclamationmark.triangle.fill"
+            tip = model.stoppedByUser ? "Move & Copy — Import stopped" : "Move & Copy — Transfer stopped"
         }
-        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Move & Copy")
+        currentStatusSymbol = symbol
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tip)
+        button.toolTip = tip
         if label.isEmpty {
             button.attributedTitle = NSAttributedString(string: "")
         } else {
@@ -323,7 +393,7 @@ final class SizingHostingView<Content: View>: NSHostingView<Content> {
         }
     }
     func show() {
-        if settingsWindow != nil {
+        if settingsWindow != nil && !model.busy {
             openSettings()
             return
         }
@@ -346,7 +416,12 @@ final class SizingHostingView<Content: View>: NSHostingView<Content> {
     }
     private func showContextMenu() {
         let menu = NSMenu()
-        if !model.devices.isEmpty && !model.busy && !model.settings {
+        if model.busy {
+            let currentItem = NSMenuItem(title: "Show Current Import", action: #selector(menuShowCurrent), keyEquivalent: "")
+            currentItem.target = self
+            menu.addItem(currentItem)
+            menu.addItem(.separator())
+        } else if !model.devices.isEmpty && !model.settings {
             for path in model.devices.keys.sorted() {
                 if let dev = model.devices[path] {
                     let actionTitle = (model.reviews[path] == nil ? "Scan " : "Review ") + model.deviceTitle(dev)
@@ -361,9 +436,11 @@ final class SizingHostingView<Content: View>: NSHostingView<Content> {
         let historyItem = NSMenuItem(title: "Recent Imports", action: #selector(menuHistory), keyEquivalent: "")
         historyItem.target = self
         menu.addItem(historyItem)
-        let healthItem = NSMenuItem(title: "Library Health", action: #selector(menuHealth), keyEquivalent: "")
-        healthItem.target = self
-        menu.addItem(healthItem)
+        if model.linked {
+            let healthItem = NSMenuItem(title: "Library Health", action: #selector(menuHealth), keyEquivalent: "")
+            healthItem.target = self
+            menu.addItem(healthItem)
+        }
         menu.addItem(.separator())
         let settingsItem = NSMenuItem(title: "Settings…", action: #selector(menuSettings), keyEquivalent: ",")
         settingsItem.target = self
@@ -375,13 +452,14 @@ final class SizingHostingView<Content: View>: NSHostingView<Content> {
             menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 4), in: button)
         }
     }
+    @objc private func menuShowCurrent() { show() }
     @objc private func menuReviewDevice(_ sender: NSMenuItem) {
         if let path = sender.representedObject as? String, let v = model.devices[path] {
             model.review(v)
         }
     }
-    @objc private func menuHistory() { model.open(.history) }
-    @objc private func menuHealth() { model.open(.health) }
+    @objc private func menuHistory() { model.openHistory(.history) }
+    @objc private func menuHealth() { model.openHistory(.health) }
     @objc private func menuSettings() { openSettings() }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
         show()
