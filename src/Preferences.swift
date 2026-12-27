@@ -23,7 +23,6 @@ struct Preferences: Equatable {
     var graph = true
     var eta = true
     var binary = false
-    var watchExports = false
     var prepare = true
     var notifyReady = true
     var telegramDecisions = true
@@ -66,7 +65,6 @@ struct Preferences: Equatable {
         read("graph", &p.graph)
         read("eta", &p.eta)
         read("binary", &p.binary)
-        read("watchExports", &p.watchExports)
         read("repairLibrary", &p.repairLibrary)
         read("checkReplacements", &p.checkReplacements)
         read("telegramDecisions", &p.telegramDecisions)
@@ -104,7 +102,7 @@ struct Preferences: Equatable {
             "repairLibrary": repairLibrary,
             "checkReplacements": checkReplacements,
             "telegramDecisions": telegramDecisions,
-            "watchExports": watchExports, "prepare": prepare, "notifyReady": notifyReady, "ejectCamera": ejectCamera,
+            "prepare": prepare, "notifyReady": notifyReady, "ejectCamera": ejectCamera,
             "graph": graph, "eta": eta, "binary": binary, "sound": sound, "showReceipt": showReceipt,
         ]
         for (key, value) in fields { store.set(value, forKey: key) }

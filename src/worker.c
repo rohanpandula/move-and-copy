@@ -126,8 +126,7 @@ int main(int argc, char **argv) {
     char *libraries, *stdlib, *script;
     if (asprintf(&libraries, "%s/../Frameworks", bin) < 0 ||
         asprintf(&stdlib, "%s/../Resources/python.zip", bin) < 0 ||
-        asprintf(&script, "%s/../Resources/%s.py", bin,
-                 argc > 1 && !strcmp(argv[1], "catalog") ? "catalog" : "engine") < 0) return 1;
+        asprintf(&script, "%s/../Resources/engine.py", bin) < 0) return 1;
 
     if (PyImport_AppendInittab("_mc_sha256", PyInit__mc_sha256) < 0) return 1;
 

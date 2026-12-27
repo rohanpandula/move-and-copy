@@ -56,7 +56,6 @@ final class SizingHostingView<Content: View>: NSHostingView<Content> {
 
     var listeners = [NSObjectProtocol]()
     func applicationDidFinishLaunching(_ n: Notification) {
-        LaptopPackages.shared.configure(model.prefs.watchExports)
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.image = NSImage(
             systemSymbolName: "sdcard", accessibilityDescription: "Move & Copy")
@@ -218,7 +217,7 @@ final class SizingHostingView<Content: View>: NSHostingView<Content> {
         model.settingsPage = nil
         if let window = settingsWindow {
             if let requested {
-                let allowed: Set<SettingsPage> = [.history, .health, .laptop]
+                let allowed: Set<SettingsPage> = [.history, .health]
                 if !settingsReadOnly || allowed.contains(requested) {
                     settingsRouter.page = requested
                 }
@@ -232,7 +231,7 @@ final class SizingHostingView<Content: View>: NSHostingView<Content> {
         if !readOnly { model.settings = true }
         let page: SettingsPage
         if readOnly {
-            let allowed: Set<SettingsPage> = [.history, .health, .laptop]
+            let allowed: Set<SettingsPage> = [.history, .health]
             page = (requested != nil && allowed.contains(requested!)) ? requested! : .history
         } else {
             page = requested ?? (model.configured ? .general : .server)
@@ -265,7 +264,6 @@ final class SizingHostingView<Content: View>: NSHostingView<Content> {
         if !wasReadOnly {
             model.closeSettings(next)
             if next != nil { inspectLibrary() }
-            LaptopPackages.shared.configure(model.prefs.watchExports)
         }
     }
     func updateStatusItem() {
@@ -366,9 +364,6 @@ final class SizingHostingView<Content: View>: NSHostingView<Content> {
         let healthItem = NSMenuItem(title: "Library Health", action: #selector(menuHealth), keyEquivalent: "")
         healthItem.target = self
         menu.addItem(healthItem)
-        let laptopItem = NSMenuItem(title: "Prepare for Laptop…", action: #selector(menuLaptop), keyEquivalent: "")
-        laptopItem.target = self
-        menu.addItem(laptopItem)
         menu.addItem(.separator())
         let settingsItem = NSMenuItem(title: "Settings…", action: #selector(menuSettings), keyEquivalent: ",")
         settingsItem.target = self
@@ -387,14 +382,13 @@ final class SizingHostingView<Content: View>: NSHostingView<Content> {
     }
     @objc private func menuHistory() { model.open(.history) }
     @objc private func menuHealth() { model.open(.health) }
-    @objc private func menuLaptop() { model.open(.laptop) }
     @objc private func menuSettings() { openSettings() }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
         show()
         return true
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if LaptopPackages.shared.busy || model.committing || model.ejecting || !model.ejectingDevices.isEmpty {
+        if model.committing || model.ejecting || !model.ejectingDevices.isEmpty {
             return .terminateCancel
         }
         model.cancel()

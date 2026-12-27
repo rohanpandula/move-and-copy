@@ -103,7 +103,7 @@ To grab videos first, choose **Videos → Move** (or **Copy**), then **Review ph
 | `⌘,` | Open Settings (or read-only history during a transfer) |
 | `⌘W` | Close the Settings window |
 
-Right-click the menu bar icon for quick access to connected drives, **Recent Imports**, **Library Health**, **Prepare for Laptop**, and **Settings**.
+Right-click the menu bar icon for quick access to connected drives, **Recent Imports**, **Library Health**, and **Settings**.
 
 ## How it stays fast and safe
 
@@ -118,27 +118,14 @@ Scans and transfers are designed to keep your Mac and server busy without cuttin
 
 Every transfer writes a JSON Lines receipt to `~/Library/Application Support/Move & Copy/Receipts/` containing filenames, paths, hashes, copied bytes, and elapsed time. Review receipts before sharing them.
 
-## Prepare for Laptop
-
-Package a single Lightroom Classic shoot into a verified local ZIP with its edits, cached previews, and optional Smart Previews. Original photos stay untouched, and this works without the FTPDropbox plug-in.
-
-1. In Lightroom Classic, select the photos and choose **File → Export as Catalog**. Check **Include available previews** and uncheck **Export negative files**. Check **Build / Include Smart Previews** for offline editing.
-2. In Move & Copy, choose **More → Prepare for Laptop → Choose Exported Catalog** and pick the `.lrcat` file. Review the photo count, size, and preview coverage, then click **Create ZIP**.
-3. Click **Show in Finder**, copy the ZIP to your laptop, unzip it on local storage, and open the exported `.lrcat` beside its previews. Keep it separate until you are ready to bring edits back.
-
-For repeat exports, turn on **Settings → Laptop → Automatically package Lightroom exports** and export each shoot into its own folder inside `~/Pictures/Move & Copy/Exports/`. Move & Copy checks every 30 seconds for stable exports and writes verified ZIPs to `~/Pictures/Move & Copy/Packages/`. Nothing is sent to another computer.
-
-Tested with Lightroom Classic 16.0.1 on macOS. Preview caching on a second machine can cause Lightroom to rebuild previews; if any are missing, build Standard previews in Lightroom before exporting again. Treat the ZIP as private, since it contains previews, edits, and catalog metadata.
-
 ## Settings
 
-Click the gear icon or press `⌘,`. **Save** applies changes across all pages; **Cancel** or closing discards them. While a scan or transfer is running, you can still open **Recent Imports**, **Library Health**, and **Laptop** while configuration pages stay read-only.
+Click the gear icon or press `⌘,`. **Save** applies changes across all pages; **Cancel** or closing discards them. While a scan or transfer is running, you can still open **Recent Imports** and **Library Health** while configuration pages stay read-only.
 
 <img src="docs/folders.png" width="740" alt="Folders settings showing editable inbox, sorted library, and video folder names with a path preview.">
 
 | Page | Controls |
 | --- | --- |
-| Laptop | Inspect and package a Lightroom export, or watch the local Exports folder (off by default). |
 | General | Open at login, scan at launch or on connect, default media selection, full drive vs `DCIM` and `PRIVATE`, auto-eject for eligible cards, completion sound, and revealing receipts. |
 | Server | SSH host, optional port, library path, and connection test. |
 | Folders | Photo inbox, sorted library, and video folder names with live path previews. |
@@ -190,7 +177,6 @@ The remaining suites require Python 3.11+ and FFmpeg. The GUI test uses a tempor
 
 ```sh
 python3 -B tests/run.py
-python3 -B tests/portable.py
 python3 -B tests/gui.py
 python3 -B tests/card.py
 ```

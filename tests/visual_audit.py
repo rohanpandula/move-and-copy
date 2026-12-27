@@ -533,17 +533,6 @@ harness_body = r"""
                 step = 25
             case 25:
                 snapWindow(activeSettingsWin!, "26_settings_health")
-                let lp = LaptopPackages.shared
-                lp.source = URL(fileURLWithPath: "/tmp/2026-12-25_Kyoto_Street_Portraits_A7RVI.lrcat")
-                lp.info = ["token": "abc123", "photos": 148, "size": 685_000_000.0, "smart": 148, "minimum": 2560]
-                lp.finished = URL(fileURLWithPath: "/tmp/2026-12-24_Tokyo_Night.zip")
-                lp.watchStatus = "Waiting for a stable export…"
-                var lpPrefs = base
-                lpPrefs.watchExports = true
-                openAuditSettings(.laptop, prefs: lpPrefs)
-                step = 26
-            case 26:
-                snapWindow(activeSettingsWin!, "27_settings_laptop")
                 openAuditSettings(.general, prefs: base)
                 step = 27
             case 27:
@@ -608,7 +597,6 @@ try:
             "Settings.swift",
             "Preferences.swift",
             "Workflow.swift",
-            "Laptop.swift",
             "-o",
             str(app / "Contents/MacOS/MoveCopy"),
         ],

@@ -7,7 +7,7 @@ if [[ -e "$APP" ]]; then
     exit 1
 fi
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp engine.py library.py catalog.py Preview.icns "$APP/Contents/Resources/"
+cp engine.py library.py Preview.icns "$APP/Contents/Resources/"
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -31,7 +31,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 zsh runtime.sh "$APP/Contents" "$tmp"
 for arch in arm64 x86_64; do
-    xcrun swiftc -target "$arch-apple-macosx14.0" -O -parse-as-library App.swift Interface.swift Model.swift Style.swift Settings.swift Preferences.swift Workflow.swift Laptop.swift -o "$tmp/$arch"
+    xcrun swiftc -target "$arch-apple-macosx14.0" -O -parse-as-library App.swift Interface.swift Model.swift Style.swift Settings.swift Preferences.swift Workflow.swift -o "$tmp/$arch"
 done
 xcrun lipo -create "$tmp/arm64" "$tmp/x86_64" -output "$APP/Contents/MacOS/MoveCopy"
 sign=(-f -s -)

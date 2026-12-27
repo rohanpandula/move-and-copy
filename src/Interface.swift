@@ -126,8 +126,6 @@ struct Panel: View {
                 Button("Recent Imports") { m.open(.history) }
                 Button("Library Health") { m.open(.health) }
                 Menu("More") {
-                    Button("Prepare for Laptop…") { m.open(.laptop) }
-                    Divider()
                     Button("Refresh Drives") { m.discover() }
                     Button("Check Server") { m.health() }
                     Button("Show Receipts in Finder") { revealReceipts() }
@@ -918,9 +916,6 @@ struct Panel: View {
                             Text(folder + "/").note().textSelection(.enabled)
                         }
                     }.font(.callout)
-                }
-                if m.ready {
-                    Button("Prepare for Laptop…") { m.open(.laptop) }.buttonStyle(ButtonLook())
                 }
                 if m.canEject {
                     let ejectTitle = !m.ejectError.isEmpty

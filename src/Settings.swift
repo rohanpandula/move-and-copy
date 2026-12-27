@@ -5,7 +5,6 @@ import SwiftUI
 enum SettingsPage: String, CaseIterable {
     case history = "Recent Imports"
     case health = "Library Health"
-    case laptop = "Laptop"
     case general = "General"
     case server = "Server"
     case folders = "Folders"
@@ -16,7 +15,6 @@ enum SettingsPage: String, CaseIterable {
         switch self {
         case .health: "waveform.path.ecg"
         case .history: "clock"
-        case .laptop: "laptopcomputer"
         case .general: "gearshape"
         case .server: "server.rack"
         case .folders: "folder"
@@ -154,7 +152,6 @@ struct SettingsView: View {
                         switch page {
                         case .history, .health:
                             LibraryPane(prefs: Preferences.load(), history: page == .history)
-                        case .laptop: LaptopPane(automatic: $draft.watchExports, readOnly: readOnly)
                         case .general: general.disabled(readOnly)
                         case .server: server.disabled(readOnly)
                         case .folders: folders.disabled(readOnly)
