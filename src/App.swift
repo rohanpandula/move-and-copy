@@ -33,10 +33,26 @@ final class SizingHostingView<Content: View>: NSHostingView<Content> {
     let model = Agent()
     var timer: Timer?
     var libraryTimer: Timer?
+    var alertTimer: Timer?
+    private var applyingAlerts = false
     private var inspecting = false
+    private func pollAlertDecisions() {
+        let prefs = model.prefs
+        guard !applyingAlerts, !inspecting, !model.busy, LibraryLink.hasOpenAlerts,
+            LibraryLink.supportsHistory, LibraryLink.matches(prefs)
+        else { return }
+        applyingAlerts = true
+        DispatchQueue.global(qos: .utility).async {
+            let applied = LibraryLink.applyPendingDecisions(prefs)
+            DispatchQueue.main.async {
+                self.applyingAlerts = false
+                if applied { self.inspectLibrary() }
+            }
+        }
+    }
     private func inspectLibrary() {
         let prefs = model.prefs
-        guard !inspecting, !model.busy, LibraryLink.supportsHistory, LibraryLink.matches(prefs) else { return }
+        guard !inspecting, !applyingAlerts, !model.busy, LibraryLink.supportsHistory, LibraryLink.matches(prefs) else { return }
         inspecting = true
         DispatchQueue.global(qos: .utility).async {
             LibraryLink.inspect(prefs)
@@ -218,6 +234,10 @@ final class SizingHostingView<Content: View>: NSHostingView<Content> {
             self?.inspectLibrary()
         }
         libraryTimer?.tolerance = 30
+        alertTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+            self?.pollAlertDecisions()
+        }
+        alertTimer?.tolerance = 5
         if CommandLine.arguments.contains("--show") { show() }
     }
     func openHistory(_ tab: HistoryTab = .history) {

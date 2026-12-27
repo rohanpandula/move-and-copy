@@ -84,6 +84,7 @@ swift = (
         model.devices["fixture"]=[:]
         show()
         timer=Timer.scheduledTimer(withTimeInterval:0.45,repeats:true){[self] _ in
+            if self.layoutScheduled { return }
             switch step {
             case 0:
                 snap("idle"); openSettings(); step=1

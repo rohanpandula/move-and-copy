@@ -51,7 +51,7 @@ enum LibraryLink {
         p.standardOutput = pipe
         guard (try? p.run()) != nil else { return ["error": "Unavailable"] }
         let limit: Double =
-            ["monitor","refresh"].contains(op) ? 650 : op == "backup" ? 1810 : op == "retry" ? 280 : op == "health" ? 120 : 25
+            ["monitor","refresh"].contains(op) ? 650 : op == "backup" ? 1810 : ["retry","apply-decisions"].contains(op) ? 280 : op == "health" ? 120 : 25
         let timeout = DispatchWorkItem { if p.isRunning { p.terminate() } }
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + limit, execute: timeout)
         defer { timeout.cancel() }
@@ -69,6 +69,17 @@ enum LibraryLink {
     static let arrival = Notification.Name("CardReceiptCompleted")
     static let checked = Notification.Name("LibraryCheckCompleted")
     static var supportsHistory: Bool { profile.flag("history") }
+    static var hasOpenAlerts: Bool {
+        guard let data = try? Data(contentsOf: state.appendingPathComponent("decisions.json")),
+            let obj = try? JSONSerialization.jsonObject(with: data) as? J,
+            let open = obj["open_alerts"] as? J
+        else { return false }
+        return !open.isEmpty
+    }
+    static func applyPendingDecisions(_ prefs: Preferences) -> Bool {
+        guard supportsHistory, matches(prefs), hasOpenAlerts else { return false }
+        return call("apply-decisions").int("applied") > 0
+    }
     static func inspect(_ prefs: Preferences) {
         guard supportsHistory, matches(prefs) else { return }
         if prefs.repairLibrary, active, let url = URL(string: profile.str("share")),
@@ -210,6 +221,7 @@ struct LibraryPane: View {
     @State private var backupReceipt: URL?
     @State private var retrying = ""
     @State private var failure = ""
+    @State private var resettingMuted = false
     @State private var updated: Date?
     private var connected: Bool { LibraryLink.matches(prefs) }
     func refresh(check: Bool = false) {
@@ -418,6 +430,25 @@ struct LibraryPane: View {
                                 checking)
                         }
                         if !checking && !backup.isEmpty && backupReceipt == item.id { Text(backup) }
+                    }
+                }
+                if ledger.int("mutedCount") > 0 {
+                    Section("Telegram alerts") {
+                        HStack {
+                            Text("\(ledger.int("mutedCount")) muted or snoozed alert" + (ledger.int("mutedCount") == 1 ? "" : "s"))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button(resettingMuted ? "Resetting…" : "Reset Muted Alerts") {
+                                resettingMuted = true
+                                DispatchQueue.global(qos: .utility).async {
+                                    _ = LibraryLink.call("reset-muted")
+                                    DispatchQueue.main.async {
+                                        resettingMuted = false
+                                        refresh()
+                                    }
+                                }
+                            }.disabled(resettingMuted)
+                        }
                     }
                 }
             }
